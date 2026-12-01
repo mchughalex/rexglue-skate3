@@ -5,7 +5,14 @@
 namespace rex::kernel::guest_presence {
 namespace {
 
-std::atomic<uint32_t> g_gameplay_context_value{0};
+// Not 0 before the title has set the context: 0 means "frontend/loading" to
+// consumers, and the native renderer evaluates it from its first frame. When
+// that frame ran before the title's boot-time XUserSetContext(0x8001, 7),
+// the renderer entered its loading-screen state at 0 and flipped on 7 mid
+// intro movie, stalling boot on the first frame. An unset value compares like
+// the boot value 7 (!= 0 and != 1).
+constexpr uint32_t kContextUnset = 0xFFFFFFFFu;
+std::atomic<uint32_t> g_gameplay_context_value{kContextUnset};
 
 }  // namespace
 
