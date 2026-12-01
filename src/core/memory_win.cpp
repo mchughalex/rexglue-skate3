@@ -238,5 +238,7 @@ bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) 
   return UnmapViewOfFile(base_address) ? true : false;
 }
 
+void RegisterProtectionShadow(void* /*base*/, size_t /*length*/) {}
+
 }  // namespace memory
 }  // namespace rex
