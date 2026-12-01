@@ -161,6 +161,9 @@ int main(int argc, char** argv) {
   } else {
     rexglue::ui::DoneSummary(elapsed);
   }
-  rexglue::ui::Shutdown();
-  return exit_code;
+  // Hard-exit instead of graceful Shutdown() + static teardown: after a
+  // successful codegen run, logging/UI sink teardown ordering can segfault and
+  // turn a completed generation into a non-zero exit for the build system.
+  // CodegenWriter has already flushed and closed all generated files.
+  _Exit(exit_code);
 }
