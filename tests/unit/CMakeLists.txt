@@ -5,6 +5,7 @@ add_executable(unit_tests
     memory/protection_shadow_test.cpp
     kernel/object_table_test.cpp
     core/cvar_test.cpp
+    core/debug_read_test.cpp
     core/fiber_test.cpp
     core/sha256_test.cpp
     core/stream_test.cpp
