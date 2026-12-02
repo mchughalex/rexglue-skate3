@@ -50,9 +50,16 @@ class InputSystem : public system::IInputSystem {
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
 
  private:
+  // One host slot's state merged across drivers. any_connected counts every
+  // driver, device_connected only real devices (not the NOP fallback pad).
+  bool MergeHostState(uint32_t host, X_INPUT_STATE* merged, bool* any_connected,
+                      bool* device_connected);
+
   rex::ui::Window* window_ = nullptr;
 
   std::vector<std::unique_ptr<InputDriver>> drivers_;
+  // Game player numbers -> host slots (see PlayerOneMap).
+  PlayerOneMap player_one_;
   std::function<bool()> active_callback_ = nullptr;
   std::function<void()> menu_chord_callback_ = nullptr;
   bool menu_chord_down_ = false;

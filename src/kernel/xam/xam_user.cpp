@@ -539,6 +539,14 @@ u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
   // Showing sign-in is a system-UI operation. It should not imply that a local
   // profile has signed in; titles observe the UI notification and then continue
   // along their signed-out path.
+  // Only player 1 has a profile and nothing can sign one in here, so a title
+  // that keeps asking is being played from another player number.
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 3) {
+    REXLOG_WARN(
+        "XamShowSigninUI: the game asked to sign in a profile; only player 1 has one (the "
+        "first controller or keyboard used is player 1)");
+  }
   kernel_state->BroadcastNotification(0x00000009, 1);
   ++xam_dialogs_shown_;
 

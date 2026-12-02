@@ -10,6 +10,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+#include <cstdint>
+
 #include <rex/assert.h>
 #include <rex/types.h>
 
@@ -99,5 +102,58 @@ struct X_INPUT_KEYSTROKE {
   uint8_t hid_code;
 };
 static_assert_size(X_INPUT_KEYSTROKE, 8);
+
+// Only player 1 (user index 0) has a signed-in profile, so the device the
+// player uses must be player 1 whatever slot the host gives it. Windows
+// numbers XInput pads in connection order: a second pad, a virtual pad (Steam
+// Input, DS4Windows) or a reconnect can leave the player's pad in slot 2-4,
+// the game then asks whether that player is signed in and its sign-in prompt
+// loops. The first slot that presses a button becomes player 1 by swapping
+// with slot 1 for the session; player 1's device gone for kReleaseMs releases
+// the choice so the next device used takes over.
+class PlayerOneMap {
+ public:
+  static constexpr uint32_t kSlots = 4;
+  static constexpr uint64_t kReleaseMs = 2000;
+
+  // Host slot for a game player, and game player for a host slot (a swap).
+  uint32_t Map(uint32_t index) const {
+    const int slot = slot_.load(std::memory_order_acquire);
+    if (index >= kSlots || slot <= 0) return index;
+    if (index == 0) return uint32_t(slot);
+    return index == uint32_t(slot) ? 0 : index;
+  }
+  // The first host slot with a button down becomes player 1. True when this
+  // call made the choice.
+  bool ObserveButtons(uint32_t host, uint16_t buttons) {
+    if (!buttons || host >= kSlots || slot_.load(std::memory_order_acquire) >= 0) return false;
+    int expected = -1;
+    return slot_.compare_exchange_strong(expected, int(host), std::memory_order_acq_rel);
+  }
+  // Whether player 1's device answered this poll. True when this call
+  // released the choice after kReleaseMs without it.
+  bool ObservePlayerOneConnected(bool connected, uint64_t now_ms) {
+    if (slot_.load(std::memory_order_acquire) < 0) return false;
+    if (connected) {
+      lost_since_ms_.store(0, std::memory_order_relaxed);
+      return false;
+    }
+    const uint64_t since = lost_since_ms_.load(std::memory_order_relaxed);
+    if (!since) {
+      lost_since_ms_.store(now_ms ? now_ms : 1, std::memory_order_relaxed);
+      return false;
+    }
+    if (now_ms - since < kReleaseMs) return false;
+    lost_since_ms_.store(0, std::memory_order_relaxed);
+    slot_.store(-1, std::memory_order_release);
+    return true;
+  }
+  // Host slot of player 1's device, or -1 before any device was used.
+  int player_one_slot() const { return slot_.load(std::memory_order_acquire); }
+
+ private:
+  std::atomic<int> slot_{-1};
+  std::atomic<uint64_t> lost_since_ms_{0};
+};
 
 }  // namespace rex::input

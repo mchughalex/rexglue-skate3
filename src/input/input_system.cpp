@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/input/flags.h>
@@ -52,6 +53,9 @@ REXCVAR_DEFINE_STRING(menu_chord, "rb+start", "Input",
                       "Controller chord that toggles the settings menu. Buttons joined by '+': "
                       "a, b, x, y, lb, rb, l3, r3, back, start, dpad_up, dpad_down, dpad_left, "
                       "dpad_right. Empty disables the chord.");
+REXCVAR_DEFINE_BOOL(hid_player_one_follows_first_input, true, "Input",
+                    "The first controller (or keyboard) used becomes player 1, the only player "
+                    "with a signed-in profile, whatever slot the host gives it");
 REXCVAR_DEFINE_BOOL(hid_rumble_enabled, true, "Input", "Enable controller vibration");
 REXCVAR_DEFINE_UINT32(hid_rumble_min_motor_speed, 0x1000, "Input",
                       "Minimum XInput motor speed forwarded to host controllers")
@@ -144,6 +148,9 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
                                       X_INPUT_CAPABILITIES* out_caps) {
   SCOPE_profile_cpu_f("hid");
 
+  if (REXCVAR_GET(hid_player_one_follows_first_input)) {
+    user_index = player_one_.Map(user_index);
+  }
   bool any_connected = false;
   for (auto& driver : drivers_) {
     X_RESULT result = driver->GetCapabilities(user_index, flags, out_caps);
@@ -157,18 +164,19 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
-X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
-  SCOPE_profile_cpu_f("hid");
-
-  bool any_connected = false;
+bool InputSystem::MergeHostState(uint32_t host, X_INPUT_STATE* out_merged, bool* any_connected,
+                                 bool* device_connected) {
   bool first_result = true;
   X_INPUT_STATE merged = {};
 
   for (auto& driver : drivers_) {
     X_INPUT_STATE state = {};
-    X_RESULT result = driver->GetState(user_index, &state);
+    X_RESULT result = driver->GetState(host, &state);
     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
-      any_connected = true;
+      *any_connected = true;
+      if (!dynamic_cast<nop::NopInputDriver*>(driver.get())) {
+        *device_connected = true;
+      }
     }
     if (result == X_ERROR_SUCCESS) {
       if (first_result) {
@@ -198,8 +206,44 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       }
     }
   }
+  *out_merged = merged;
+  return !first_result;
+}
 
-  if (first_result) {
+X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  SCOPE_profile_cpu_f("hid");
+
+  const bool follow = REXCVAR_GET(hid_player_one_follows_first_input);
+  uint32_t host = follow ? player_one_.Map(user_index) : user_index;
+  bool any_connected = false;
+  bool device_connected = false;
+  X_INPUT_STATE merged = {};
+  bool have_state = MergeHostState(host, &merged, &any_connected, &device_connected);
+
+  if (follow && have_state && (!active_callback_ || active_callback_()) &&
+      player_one_.ObserveButtons(host, static_cast<uint16_t>(merged.gamepad.buttons))) {
+    if (host != 0) {
+      REXLOG_WARN(
+          "Input: the device in slot {} was used first and is now player 1 (slots 1 and {} "
+          "swapped); only player 1 has a signed-in profile",
+          host + 1, host + 1);
+      // This poll asked for the pressing device's old player number. Answer
+      // with slot 1's device instead, so the game never sees the press as
+      // that player's; its next player-1 poll reads the pressing device.
+      host = player_one_.Map(user_index);
+      merged = {};
+      any_connected = false;
+      device_connected = false;
+      have_state = MergeHostState(host, &merged, &any_connected, &device_connected);
+    }
+  }
+  if (follow && user_index == 0 &&
+      player_one_.ObservePlayerOneConnected(device_connected,
+                                            rex::chrono::Clock::QueryHostUptimeMillis())) {
+    REXLOG_WARN("Input: player 1's device disconnected; the next device used becomes player 1");
+  }
+
+  if (!have_state) {
     return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
@@ -273,6 +317,9 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
         filter_motor(static_cast<uint16_t>(vibration->right_motor_speed));
   }
 
+  if (REXCVAR_GET(hid_player_one_follows_first_input)) {
+    user_index = player_one_.Map(user_index);
+  }
   bool any_connected = false;
   for (auto& driver : drivers_) {
     X_RESULT result = driver->SetState(user_index, &filtered_vibration);
@@ -290,13 +337,30 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
   SCOPE_profile_cpu_f("hid");
 
+  const bool follow = REXCVAR_GET(hid_player_one_follows_first_input);
+  const uint32_t host = follow ? player_one_.Map(user_index) : user_index;
   bool any_connected = false;
   for (auto& driver : drivers_) {
-    X_RESULT result = driver->GetKeystroke(user_index, flags, out_keystroke);
+    X_RESULT result = driver->GetKeystroke(host, flags, out_keystroke);
     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
       any_connected = true;
     }
     if (result == X_ERROR_SUCCESS || result == X_ERROR_EMPTY) {
+      if (follow && result == X_ERROR_SUCCESS && out_keystroke) {
+        // Drivers stamp the host slot; the game must see its player number.
+        const uint32_t slot = out_keystroke->user_index;
+        if ((static_cast<uint16_t>(out_keystroke->flags) & X_INPUT_KEYSTROKE_KEYDOWN) &&
+            (!active_callback_ || active_callback_()) && player_one_.ObserveButtons(slot, 1) &&
+            slot != 0) {
+          REXLOG_WARN(
+              "Input: the device in slot {} was used first and is now player 1 (slots 1 and {} "
+              "swapped); only player 1 has a signed-in profile",
+              slot + 1, slot + 1);
+        }
+        if (slot < PlayerOneMap::kSlots) {
+          out_keystroke->user_index = static_cast<uint8_t>(player_one_.Map(slot));
+        }
+      }
       return result;
     }
   }
