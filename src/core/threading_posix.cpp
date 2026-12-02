@@ -13,6 +13,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cerrno>
@@ -806,16 +807,25 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void set_priority(int new_priority) {
     WaitStarted();
+    const int min_prio = sched_get_priority_min(SCHED_FIFO);
+    const int max_prio = sched_get_priority_max(SCHED_FIFO);
+    if (min_prio >= 0 && max_prio >= min_prio) {
+      new_priority = std::clamp(new_priority, min_prio, max_prio);
+    }
     sched_param param{};
     param.sched_priority = new_priority;
     int result = pthread_setschedparam(thread_, SCHED_FIFO, &param);
     if (result != 0) {
       switch (result) {
-        case EPERM:
-          REXSYS_WARN("set_priority: permission denied");
+        case EPERM: {
+          static std::atomic<bool> logged_eperm{false};
+          if (!logged_eperm.exchange(true, std::memory_order_relaxed)) {
+            REXSYS_WARN("set_priority: permission denied (further messages suppressed)");
+          }
           break;
+        }
         case EINVAL:
-          assert_always();
+          REXSYS_WARN("set_priority: invalid priority {} for SCHED_FIFO", new_priority);
           break;
         default:
           REXSYS_WARN("set_priority: pthread_setschedparam failed ({})", result);

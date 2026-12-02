@@ -36,7 +36,15 @@
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
 
-REXCVAR_DEFINE_BOOL(ignore_thread_priorities, false, "Kernel",
+#if REX_PLATFORM_WIN32
+constexpr bool kDefaultIgnoreThreadPriorities = false;
+#else
+// POSIX set_priority uses SCHED_FIFO, which fails with EPERM for unprivileged
+// users and risks starving host threads on RT-privileged systems.
+constexpr bool kDefaultIgnoreThreadPriorities = true;
+#endif
+
+REXCVAR_DEFINE_BOOL(ignore_thread_priorities, kDefaultIgnoreThreadPriorities, "Kernel",
                     "Ignores game-specified thread priorities (Skate 3 raises its audio, "
                     "streaming and file threads; ignoring that leaves them at normal "
                     "priority against background load)");
@@ -462,8 +470,10 @@ X_STATUS XThread::Create() {
     set_name(fmt::format("XThread{:04X}", thread_->system_id()));
   }
 
-  if (creation_params_.creation_flags & 0x60) {
-    thread_->set_priority(creation_params_.creation_flags & 0x20 ? 1 : 0);
+  if (!REXCVAR_GET(ignore_thread_priorities) && (creation_params_.creation_flags & 0x60)) {
+    thread_->set_priority(creation_params_.creation_flags & 0x20
+                              ? rex::thread::ThreadPriority::kAboveNormal
+                              : rex::thread::ThreadPriority::kNormal);
   }
 
   // Assign the newly created thread to the logical processor, and also set up
