@@ -36,8 +36,10 @@
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
 
-REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
-                    "Ignores game-specified thread priorities");
+REXCVAR_DEFINE_BOOL(ignore_thread_priorities, false, "Kernel",
+                    "Ignores game-specified thread priorities (Skate 3 raises its audio, "
+                    "streaming and file threads; ignoring that leaves them at normal "
+                    "priority against background load)");
 
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
@@ -828,20 +830,27 @@ void XThread::SetPriority(int32_t increment) {
   // sets its RwAudioCore Dac audio thread to 16 - flattening that to host
   // normal made it lose its ~5ms deadline against the emulation threads,
   // which surfaced as silent-block audio crackle).
+  // (+2 is highest, as the comment says: Skate 3's simulation tick loop and
+  // file threads ask +2; mapped to above normal they woke late under load.)
   int32_t target_priority = 0;
-  if (increment >= 15) {
+  if (increment >= 2) {
     target_priority = rex::thread::ThreadPriority::kHighest;
   } else if (increment >= 1) {
     target_priority = rex::thread::ThreadPriority::kAboveNormal;
-  } else if (increment <= -15) {
+  } else if (increment <= -2) {
     target_priority = rex::thread::ThreadPriority::kLowest;
   } else if (increment <= -1) {
     target_priority = rex::thread::ThreadPriority::kBelowNormal;
   } else {
     target_priority = rex::thread::ThreadPriority::kNormal;
   }
-  if (!REXCVAR_GET(ignore_thread_priorities)) {
+  const bool apply = !REXCVAR_GET(ignore_thread_priorities);
+  if (apply) {
     thread_->set_priority(target_priority);
+  }
+  if (increment != 0) {
+    REXSYS_INFO("thread {} asks for priority {:+d} -> host {} ({})", thread_name_, increment,
+                target_priority, apply ? "applied" : "ignored: ignore_thread_priorities");
   }
 }
 
