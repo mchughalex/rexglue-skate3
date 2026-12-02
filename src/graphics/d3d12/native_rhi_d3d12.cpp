@@ -18,6 +18,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -305,6 +306,13 @@ class NrTextureViewD3D12 : public nrhi::TextureView {
   // SRV descriptor is copied from here into shader-visible binding slots.
   uint32_t staging_slot = ~0u;
   NrTextureD3D12* texture = nullptr;
+  // Ids of the cached shader-visible bindings whose key holds this view
+  // (render thread only), so destroying the view retires exactly those
+  // bindings instead of sweeping the whole cache. Ids of bindings already
+  // retired through another of their views (or trimmed) go stale; they are
+  // skipped at the flush and compacted away as the list grows.
+  std::vector<uint64_t> binding_ids;
+  size_t binding_ids_compact_at = 16;
 };
 
 class NrBindingLayoutD3D12 : public nrhi::BindingLayout {
@@ -775,30 +783,26 @@ class NrDeviceD3D12 : public nrhi::Device {
     if (view == nullptr) return;
     // Destruction is batched: the view object stays allocated (so its
     // address cannot be reused while stale binding-cache keys still hold it)
-    // and FlushDissolvedViews sweeps the binding cache ONCE per frame for
-    // the whole batch instead of once per destroyed view.
+    // and FlushDissolvedViews retires the batch once per frame.
     dissolved_views_.push_back(static_cast<NrTextureViewD3D12*>(view));
   }
 
   // Render thread, once per frame (and at device destruction): retire every
   // shader-visible binding referencing a view destroyed since the last
-  // flush, then retire the views themselves.
+  // flush, then retire the views themselves. Each view indexes its own
+  // bindings, so the cost follows what was destroyed, not the cache size.
   void FlushDissolvedViews() {
     if (dissolved_views_.empty()) return;
-    std::unordered_set<const NrTextureViewD3D12*> dissolved(dissolved_views_.begin(),
-                                                            dissolved_views_.end());
     std::lock_guard<std::mutex> lock(mutex_);
     const uint64_t submission = cp_->GetCurrentSubmission();
-    std::erase_if(bindings_, [&](auto& entry) {
-      for (uint32_t i = 0; i < entry.first.count; ++i) {
-        if (dissolved.count(entry.first.views[i]) != 0) {
-          srv_slots_.Retire(entry.second.first_slot, entry.second.count, submission);
-          return true;
-        }
-      }
-      return false;
-    });
     for (NrTextureViewD3D12* v : dissolved_views_) {
+      for (uint64_t id : v->binding_ids) {
+        const auto it = bindings_by_id_.find(id);
+        if (it == bindings_by_id_.end()) continue;  // retired through another view or trimmed
+        srv_slots_.Retire(it->second->second.first_slot, it->second->second.count, submission);
+        bindings_.erase(it->second);
+        bindings_by_id_.erase(it);
+      }
       staging_slots_.Retire(v->staging_slot, 1, submission);
       delete v;
     }
@@ -1253,7 +1257,25 @@ class NrDeviceD3D12 : public nrhi::Device {
         device_->CopyDescriptorsSimple(1, SrvCpuHandle(first_slot + i), StagingHandle(source),
                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
       }
-      it = bindings_.emplace(key, Binding{first_slot, count, frame_index_}).first;
+      const uint64_t id = next_binding_id_++;
+      it = bindings_.emplace(key, Binding{first_slot, count, frame_index_, id}).first;
+      bindings_by_id_.emplace(id, it);
+      for (uint32_t i = 0; i < count; ++i) {
+        NrTextureViewD3D12* v = views[i];
+        bool repeat = v == nullptr;
+        for (uint32_t j = 0; j < i && !repeat; ++j) {
+          repeat = views[j] == v;
+        }
+        if (repeat) continue;
+        v->binding_ids.push_back(id);
+        if (v->binding_ids.size() >= v->binding_ids_compact_at) {
+          // Long-lived views pick up ids of bindings retired through other
+          // views or trimmed; drop those so the list tracks the live bindings.
+          std::erase_if(v->binding_ids,
+                        [&](uint64_t binding_id) { return !bindings_by_id_.contains(binding_id); });
+          v->binding_ids_compact_at = std::max<size_t>(16, v->binding_ids.size() * 2);
+        }
+      }
     } else {
       it->second.last_used_frame = frame_index_;
     }
@@ -1293,6 +1315,7 @@ class NrDeviceD3D12 : public nrhi::Device {
     uint32_t first_slot;
     uint32_t count;
     uint64_t last_used_frame;
+    uint64_t id;
   };
 
   // Retires every cached binding last bound before `before_frame`. Safe for
@@ -1304,6 +1327,7 @@ class NrDeviceD3D12 : public nrhi::Device {
     return std::erase_if(bindings_, [&](auto& entry) {
       if (entry.second.last_used_frame < before_frame) {
         srv_slots_.Retire(entry.second.first_slot, entry.second.count, submission);
+        bindings_by_id_.erase(entry.second.id);
         return true;
       }
       return false;
@@ -1404,6 +1428,9 @@ class NrDeviceD3D12 : public nrhi::Device {
   SlotAllocator dsv_slots_;
   std::vector<RetiredObject> retired_;
   std::map<BindingKey, Binding> bindings_;
+  // Live bindings by id (NrTextureViewD3D12::binding_ids).
+  std::unordered_map<uint64_t, std::map<BindingKey, Binding>::iterator> bindings_by_id_;
+  uint64_t next_binding_id_ = 1;
   uint64_t binding_failures_ = 0;
   std::chrono::steady_clock::time_point last_binding_failure_log_{};
   uint64_t last_binding_trim_frame_ = 0;

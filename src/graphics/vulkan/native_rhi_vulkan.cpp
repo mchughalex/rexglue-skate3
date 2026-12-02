@@ -34,6 +34,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -300,6 +301,13 @@ class NrTextureViewVulkan : public nrhi::TextureView {
  public:
   VkImageView view = VK_NULL_HANDLE;
   NrTextureVulkan* texture = nullptr;
+  // Ids of the cached texture-table descriptor sets whose key holds this
+  // view (render thread only), so destroying the view retires exactly those
+  // sets instead of sweeping the whole cache. Ids of sets already retired
+  // through another of their views go stale; they are skipped at the flush
+  // and compacted away as the list grows.
+  std::vector<uint64_t> table_set_ids;
+  size_t table_set_ids_compact_at = 16;
 };
 
 class NrBindingLayoutVulkan : public nrhi::BindingLayout {
@@ -923,31 +931,21 @@ class NrDeviceVulkan : public nrhi::Device {
 
   // Render thread, once per frame (and at device destruction): retire every
   // cached texture descriptor set referencing a view destroyed since the
-  // last flush, then retire the views themselves.
+  // last flush, then retire the views themselves. Each view indexes its own
+  // sets, so the cost follows what was destroyed, not the cache size.
   void FlushDissolvedViews() {
     if (dissolved_views_.empty()) return;
     NrProfScope prof_scope(prof_.view_destroy);
     const uint64_t submission = cp_->GetCurrentSubmission();
-    std::unordered_set<const NrTextureViewVulkan*> dissolved(dissolved_views_.begin(),
-                                                             dissolved_views_.end());
-    for (auto it = table_sets_.begin(); it != table_sets_.end();) {
-      bool references = false;
-      for (uint32_t i = 0; i < it->first.count; ++i) {
-        if (dissolved.count(it->first.views[i]) != 0) {
-          references = true;
-          break;
-        }
-      }
-      if (references) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        RetireDescriptorSetLocked(it->second, submission);
-        it = table_sets_.erase(it);
-      } else {
-        ++it;
-      }
-    }
     std::lock_guard<std::mutex> lock(mutex_);
     for (NrTextureViewVulkan* v : dissolved_views_) {
+      for (uint64_t id : v->table_set_ids) {
+        const auto it = table_sets_by_id_.find(id);
+        if (it == table_sets_by_id_.end()) continue;  // retired through another view
+        RetireDescriptorSetLocked(it->second->second, submission);
+        table_sets_.erase(it->second);
+        table_sets_by_id_.erase(it);
+      }
       RetiredObject r;
       r.submission = submission;
       r.view = v->view;
@@ -1707,7 +1705,24 @@ class NrDeviceVulkan : public nrhi::Device {
     }
     vulkan_device_->functions().vkUpdateDescriptorSets(vulkan_device_->device(), count, writes, 0,
                                                        nullptr);
-    table_sets_.emplace(key, entry);
+    const uint64_t id = next_table_set_id_++;
+    table_sets_by_id_.emplace(id, table_sets_.emplace(key, entry).first);
+    for (uint32_t i = 0; i < count; ++i) {
+      NrTextureViewVulkan* v = views[i];
+      bool repeat = v == nullptr;
+      for (uint32_t j = 0; j < i && !repeat; ++j) {
+        repeat = views[j] == v;
+      }
+      if (repeat) continue;
+      v->table_set_ids.push_back(id);
+      if (v->table_set_ids.size() >= v->table_set_ids_compact_at) {
+        // Long-lived views pick up ids of sets retired through other views;
+        // drop those so the list tracks the live sets.
+        std::erase_if(v->table_set_ids,
+                      [&](uint64_t set_id) { return !table_sets_by_id_.contains(set_id); });
+        v->table_set_ids_compact_at = std::max<size_t>(16, v->table_set_ids.size() * 2);
+      }
+    }
     return entry.set;
   }
 
@@ -2154,6 +2169,9 @@ class NrDeviceVulkan : public nrhi::Device {
   std::vector<VkDescriptorPool> descriptor_pools_;
   std::map<Set0Key, SetEntry> set0_sets_;
   std::map<TableKey, SetEntry> table_sets_;
+  // Live texture-table sets by id (NrTextureViewVulkan::table_set_ids).
+  std::unordered_map<uint64_t, std::map<TableKey, SetEntry>::iterator> table_sets_by_id_;
+  uint64_t next_table_set_id_ = 1;
   std::vector<NrBindingLayoutVulkan*> layouts_;  // owned; no destroy API on the interface
   std::map<VkImage, NrTextureVulkan*> guest_outputs_;
   std::vector<NrTextureVulkan*> pending_clear_textures_;
