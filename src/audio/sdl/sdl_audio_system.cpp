@@ -45,10 +45,12 @@ X_STATUS SDLAudioSystem::CreateDriver([[maybe_unused]] size_t index,
 
 void SDLAudioSystem::DestroyDriver(AudioDriver* driver) {
   assert_not_null(driver);
-  auto sdldriver = dynamic_cast<SDLAudioDriver*>(driver);
-  assert_not_null(sdldriver);
-  sdldriver->Shutdown();
-  delete sdldriver;
+  if (auto* sdldriver = dynamic_cast<SDLAudioDriver*>(driver)) {
+    sdldriver->Shutdown();
+    delete sdldriver;
+  } else {
+    delete driver;
+  }
 }
 
 }  // namespace rex::audio::sdl

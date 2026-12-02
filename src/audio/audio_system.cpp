@@ -10,6 +10,11 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include <rex/assert.h>
 #include <rex/audio/audio_driver.h>
@@ -20,12 +25,16 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory/ring_buffer.h>
+#include <rex/platform.h>
 #include <rex/stream.h>
 #include <rex/string/buffer.h>
 #include <rex/platform/fpscr.h>
 #include <rex/system/thread_state.h>
 #include <rex/thread.h>
 #include <rex/cvar.h>
+#if REX_PLATFORM_LINUX
+#include <pthread.h>
+#endif
 
 REXCVAR_DEFINE_INT32(
     audio_maxqframes, 16, "Audio",
@@ -45,16 +54,87 @@ namespace {
 class SilentAudioDriver final : public rex::audio::AudioDriver {
  public:
   SilentAudioDriver(rex::memory::Memory* memory, rex::thread::Semaphore* semaphore)
-      : AudioDriver(memory), semaphore_(semaphore) {}
+      : AudioDriver(memory), semaphore_(semaphore) {
+    if (semaphore_) {
+      running_ = true;
+      pacer_thread_ = std::thread([this] { PacerThreadMain(); });
+    }
+  }
+
+  ~SilentAudioDriver() override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      running_ = false;
+    }
+    cv_.notify_all();
+    if (pacer_thread_.joinable()) {
+      pacer_thread_.join();
+    }
+  }
 
   void SubmitFrame(uint32_t /*samples_ptr*/) override {
     if (semaphore_) {
-      semaphore_->Release(1, nullptr);
+      pending_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
  private:
+  uint64_t TakePending(uint64_t max_credits) {
+    uint64_t cur = pending_.load(std::memory_order_relaxed);
+    uint64_t take = 0;
+    do {
+      take = std::min(cur, max_credits);
+      if (!take) {
+        return 0;
+      }
+    } while (!pending_.compare_exchange_weak(cur, cur - take, std::memory_order_acq_rel,
+                                             std::memory_order_relaxed));
+    return take;
+  }
+
+  void PacerThreadMain() {
+#if REX_PLATFORM_LINUX
+    pthread_setname_np(pthread_self(), "Silent Audio");
+#endif
+    // Pace credits at the console hardware cadence (256 samples @ 48 kHz =
+    // 5.333 ms) so audio-clock-synced systems (FMV playback, streamed music)
+    // run at 1.0x real time instead of spinning unconstrained.
+    using clock = std::chrono::steady_clock;
+    constexpr auto kFramePeriod = std::chrono::nanoseconds(5'333'333);
+    constexpr int64_t kMaxCreditsPerWake = 4;
+    constexpr int64_t kResyncAfterPeriods = 20;
+
+    auto next = clock::now() + kFramePeriod;
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (running_) {
+      cv_.wait_until(lock, next, [this] { return !running_; });
+      if (!running_) {
+        break;
+      }
+      const auto now = clock::now();
+      int64_t due = 1;
+      if (now > next) {
+        due += (now - next) / kFramePeriod;
+      }
+      if (due > kResyncAfterPeriods) {
+        next = now;
+        due = 1;
+      }
+      if (const uint64_t take = TakePending(uint64_t(std::min(due, kMaxCreditsPerWake)))) {
+        if (!semaphore_->Release(int(take), nullptr)) {
+          pending_.fetch_add(take, std::memory_order_relaxed);
+        }
+      }
+      next += kFramePeriod * due;
+    }
+  }
+
   rex::thread::Semaphore* semaphore_;
+  std::atomic<uint64_t> pending_{0};
+  std::thread pacer_thread_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool running_ = false;
 };
 
 int32_t AudioWorkerNativePriority() {
@@ -268,7 +348,11 @@ void AudioSystem::Shutdown() {
   // callback threads) before the semaphores they reference are destroyed.
   for (size_t i = 0; i < kMaximumClientCount; i++) {
     if (clients_[i].in_use) {
-      DestroyDriver(clients_[i].driver);
+      if (dynamic_cast<SilentAudioDriver*>(clients_[i].driver)) {
+        delete clients_[i].driver;
+      } else {
+        DestroyDriver(clients_[i].driver);
+      }
       if (clients_[i].wrapped_callback_arg) {
         memory()->SystemHeapFree(clients_[i].wrapped_callback_arg);
       }
@@ -336,7 +420,11 @@ void AudioSystem::UnregisterClient(size_t index) {
 
   auto global_lock = global_critical_region_.Acquire();
   assert_true(index < kMaximumClientCount);
-  DestroyDriver(clients_[index].driver);
+  if (dynamic_cast<SilentAudioDriver*>(clients_[index].driver)) {
+    delete clients_[index].driver;
+  } else {
+    DestroyDriver(clients_[index].driver);
+  }
   memory()->SystemHeapFree(clients_[index].wrapped_callback_arg);
   clients_[index] = {nullptr, 0, 0, 0, false};
 
