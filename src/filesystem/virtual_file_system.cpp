@@ -228,14 +228,30 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
   return true;
 }
 
-bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
-  auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-    return rex::string::utf8_starts_with_case(path, s.first);
-  });
-  if (it == symlinks_.cend()) {
-    return false;
+namespace {
+// Nested overlays must override a broader directory alias regardless of
+// unordered-map iteration order. Match a complete component (or scheme),
+// so an alias for "recipe" cannot capture "recipe_backup".
+auto MostSpecificLink(const std::unordered_map<std::string, std::string>& links,
+                      std::string_view path) {
+  auto best = links.cend();
+  for (auto it = links.cbegin(); it != links.cend(); ++it) {
+    const auto& prefix = it->first;
+    if (prefix.empty() || !rex::string::utf8_starts_with_case(path, prefix)) continue;
+    const bool boundary = path.size() == prefix.size() || prefix.back() == ':' ||
+        prefix.back() == '\\' || prefix.back() == '/' ||
+        path[prefix.size()] == '\\' || path[prefix.size()] == '/';
+    if (boundary && (best == links.cend() || prefix.size() > best->first.size())) best = it;
   }
-  target = (*it).second;
+  return best;
+}
+}  // namespace
+
+bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
+  auto global_lock = global_critical_region_.Acquire();
+  auto it = MostSpecificLink(symlinks_, path);
+  if (it == symlinks_.cend()) return false;
+  target = it->second;
   return true;
 }
 
@@ -243,16 +259,10 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
   result = path;
   bool was_resolved = false;
   while (true) {
-    auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-      return rex::string::utf8_starts_with_case(result, s.first);
-    });
-    if (it == symlinks_.cend()) {
-      break;
-    }
-    // Found symlink!
-    auto target_path = (*it).second;
-    auto relative_path = result.substr((*it).first.size());
-    result = target_path + relative_path;
+    auto it = MostSpecificLink(symlinks_, result);
+    if (it == symlinks_.cend()) break;
+    const auto relative_path = result.substr(it->first.size());
+    result = it->second + relative_path;
     was_resolved = true;
   }
   return was_resolved;
