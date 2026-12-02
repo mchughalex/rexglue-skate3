@@ -158,7 +158,13 @@ class TimerQueue {
   std::jthread dispatch_thread_;
 };
 
-rex::thread::TimerQueue timer_queue_;
+// Created on first use, not as a global: a global's constructor runs while
+// this module is loading, and the dispatch thread started there would run the
+// host executable's TLS callbacks before that executable's CRT has started.
+TimerQueue& timer_queue() {
+  static TimerQueue queue;
+  return queue;
+}
 
 void TimerQueueWaitItem::Disarm() {
   State state;
@@ -195,15 +201,15 @@ void TimerQueueWaitItem::Disarm() {
 
 std::weak_ptr<WaitItem> QueueTimerOnce(std::move_only_function<void(void*)> callback,
                                        void* userdata, WaitItem::clock::time_point due) {
-  return timer_queue_.QueueTimer(std::make_shared<WaitItem>(
-      std::move(callback), userdata, &timer_queue_, due, WaitItem::clock::duration::zero()));
+  return timer_queue().QueueTimer(std::make_shared<WaitItem>(
+      std::move(callback), userdata, &timer_queue(), due, WaitItem::clock::duration::zero()));
 }
 
 std::weak_ptr<WaitItem> QueueTimerRecurring(std::move_only_function<void(void*)> callback,
                                             void* userdata, WaitItem::clock::time_point due,
                                             WaitItem::clock::duration interval) {
-  return timer_queue_.QueueTimer(
-      std::make_shared<WaitItem>(std::move(callback), userdata, &timer_queue_, due, interval));
+  return timer_queue().QueueTimer(
+      std::make_shared<WaitItem>(std::move(callback), userdata, &timer_queue(), due, interval));
 }
 
 }  // namespace rex::thread
