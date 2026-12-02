@@ -49,10 +49,10 @@ uint32_t CalculateMonitorDpi(GdkMonitor* monitor) {
   return std::clamp(dpi, uint32_t(48), uint32_t(384));
 }
 
-uint32_t QueryWidgetDpi(GtkWidget* widget) {
+GdkMonitor* QueryWidgetMonitor(GtkWidget* widget) {
   GdkDisplay* display = widget ? gtk_widget_get_display(widget) : gdk_display_get_default();
   if (!display) {
-    return kDefaultDpi;
+    return nullptr;
   }
 
   GdkMonitor* monitor = nullptr;
@@ -68,7 +68,11 @@ uint32_t QueryWidgetDpi(GtkWidget* widget) {
   if (!monitor && gdk_display_get_n_monitors(display) > 0) {
     monitor = gdk_display_get_monitor(display, 0);
   }
-  return CalculateMonitorDpi(monitor);
+  return monitor;
+}
+
+uint32_t QueryWidgetDpi(GtkWidget* widget) {
+  return CalculateMonitorDpi(QueryWidgetMonitor(widget));
 }
 
 uint32_t ResolveWindowWidth(uint32_t requested_width) {
@@ -387,6 +391,15 @@ GTKWindow::~GTKWindow() {
 
 uint32_t GTKWindow::GetLatestDpiImpl() const {
   return dpi_;
+}
+
+float GTKWindow::QueryDisplayRefreshHzImpl() const {
+  GdkMonitor* monitor = QueryWidgetMonitor(drawing_area_ ? drawing_area_ : window_);
+  if (!monitor) {
+    return 0.0f;
+  }
+  const int refresh_mhz = gdk_monitor_get_refresh_rate(monitor);
+  return refresh_mhz > 0 ? float(refresh_mhz) / 1000.0f : 0.0f;
 }
 
 void GTKWindow::UpdateDpi(WindowDestructionReceiver* destruction_receiver) {
@@ -749,6 +762,7 @@ void GTKWindow::HandleSizeUpdate(WindowDestructionReceiver& destruction_receiver
   if (destruction_receiver.IsWindowDestroyedOrClosed()) {
     return;
   }
+  UpdateCachedDisplayRefresh();
 
   GtkAllocation drawing_area_allocation;
   gtk_widget_get_allocation(drawing_area_, &drawing_area_allocation);
