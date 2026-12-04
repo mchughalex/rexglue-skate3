@@ -141,6 +141,8 @@ enum class CompareFunc : uint32_t {
   kLess,
   kLessEqual,
   kEqual,
+  kGreater,
+  kGreaterEqual,
 };
 
 enum class CullMode : uint32_t {

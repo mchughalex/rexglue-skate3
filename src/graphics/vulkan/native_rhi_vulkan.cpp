@@ -232,6 +232,10 @@ VkCompareOp ToVkCompare(nrhi::CompareFunc func) {
       return VK_COMPARE_OP_LESS_OR_EQUAL;
     case nrhi::CompareFunc::kEqual:
       return VK_COMPARE_OP_EQUAL;
+    case nrhi::CompareFunc::kGreater:
+      return VK_COMPARE_OP_GREATER;
+    case nrhi::CompareFunc::kGreaterEqual:
+      return VK_COMPARE_OP_GREATER_OR_EQUAL;
     case nrhi::CompareFunc::kAlways:
     default:
       return VK_COMPARE_OP_ALWAYS;
