@@ -13,6 +13,8 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <string>
 
 #include <rex/chrono/chrono_steady_cast.h>
@@ -376,6 +378,63 @@ u32 RtlInitializeCriticalSectionAndSpinCount_entry(ppc_ptr_t<X_RTL_CRITICAL_SECT
   return xeRtlInitializeCriticalSectionAndSpinCount(cs, cs.guest_address(), spin_count);
 }
 
+namespace {
+
+// Hand-off of a contended critical section.
+//
+// RtlLeaveCriticalSection passes a contended section on by setting its event:
+// owning_thread stays 0 until the waiter that receives the signal wakes up and
+// takes ownership. On the console the kernel gives that signal to a thread that
+// is already waiting. The host event has no such hand-off: the signal sits in
+// the event until some thread consumes it, and a thread that starts waiting now
+// consumes it ahead of one that is only just being woken. A thread that leaves
+// and re-enters in a loop therefore keeps taking back its own signal and the
+// thread it meant to wake never runs (seen in Skate 3 as a boot that
+// intermittently stalls on a black screen).
+//
+// So a release that has waiters leaves an id for its signal in recursion_count,
+// which is otherwise unused while the section has no owner (every acquire sets
+// it to 1). A thread that sees such an id before it registers as a waiter knows
+// that signal was issued for somebody else, and stays out of the event until
+// the id is gone: the woken waiter took ownership, or released again.
+std::atomic<uint32_t> g_critical_section_handoff_serial{0};
+
+int32_t NextCriticalSectionHandoffId() {
+  const uint32_t serial =
+      g_critical_section_handoff_serial.fetch_add(1, std::memory_order_relaxed);
+  return -static_cast<int32_t>((serial & 0x3FFFFFFF) + 1);
+}
+
+// The id of the hand-off in transit, or 0 if there is none.
+int32_t PendingCriticalSectionHandoff(const X_RTL_CRITICAL_SECTION* cs) {
+  if (cs->owning_thread != 0) {
+    return 0;
+  }
+  const int32_t id = cs->recursion_count;
+  return id < 0 ? id : 0;
+}
+
+// Waits until the hand-off `id` has been taken. Bounded: if its signal is never
+// picked up (the waiter was terminated), give up and compete for it.
+void WaitForCriticalSectionHandoff(const X_RTL_CRITICAL_SECTION* cs, int32_t id) {
+  constexpr int kYieldPolls = 64;
+  constexpr auto kSleepPoll = std::chrono::microseconds(100);
+  constexpr auto kMaxWait = std::chrono::milliseconds(50);
+
+  for (int i = 0; i < kYieldPolls; ++i) {
+    if (PendingCriticalSectionHandoff(cs) != id) {
+      return;
+    }
+    rex::thread::MaybeYield();
+  }
+  const auto deadline = std::chrono::steady_clock::now() + kMaxWait;
+  while (PendingCriticalSectionHandoff(cs) == id && std::chrono::steady_clock::now() < deadline) {
+    rex::thread::Sleep(kSleepPoll);
+  }
+}
+
+}  // namespace
+
 void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
   uint32_t spin_count = cs->header.absolute * 256;
@@ -397,8 +456,14 @@ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
     }
   }
 
+  // A hand-off already in transit was issued before this thread started
+  // waiting, so its signal belongs to another waiter.
+  const int32_t pending_handoff = PendingCriticalSectionHandoff(cs);
   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
     // Create a full waiter.
+    if (pending_handoff != 0) {
+      WaitForCriticalSectionHandoff(cs, pending_handoff);
+    }
     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs.host_address()), 8, 0, 0, nullptr);
   }
 
@@ -439,6 +504,11 @@ void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   }
 
   // Not owned - unlock!
+  if (cs->lock_count > 0) {
+    // There are waiters, so the release below signals one of them. Tag that
+    // signal so that threads arriving from now on leave it to them.
+    cs->recursion_count = NextCriticalSectionHandoffId();
+  }
   cs->owning_thread = 0;
   if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
     // There were waiters - wake one of them.
