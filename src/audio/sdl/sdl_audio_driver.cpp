@@ -161,14 +161,23 @@ bool SDLAudioDriver::Initialize() {
   // what "auto" resolves to, only meaningful when no explicit size was
   // requested (the device otherwise just reflects the request). Queried
   // after the stereo fallback so it reflects the device actually in use.
-  if (requested_sample_frames <= 0) {
-    SDL_AudioSpec active_spec = {};
-    int device_sample_frames = 0;
-    if (SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames) &&
-        device_sample_frames > 0) {
-      SetAutoDeviceSampleFrames(device_sample_frames);
-    }
+  SDL_AudioSpec active_spec = {};
+  int device_sample_frames = 0;
+  const bool have_active_format =
+      SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames);
+  if (requested_sample_frames <= 0 && have_active_format && device_sample_frames > 0) {
+    SetAutoDeviceSampleFrames(device_sample_frames);
   }
+  const char* driver_name = SDL_GetCurrentAudioDriver();
+  const char* device_name = SDL_GetAudioDeviceName(sdl_device);
+  REXAPU_INFO(
+      "SDL audio initialized: driver={} device='{}' device_fmt={}Hz/{}ch stream_ch={} "
+      "buffer_frames={} (requested={}) steady={}",
+      driver_name ? driver_name : "unknown", device_name ? device_name : "unknown",
+      have_active_format ? active_spec.freq : obtained_spec.freq,
+      have_active_format ? active_spec.channels : obtained_spec.channels,
+      int(sdl_device_channels_), device_sample_frames, requested_sample_frames,
+      REXCVAR_GET(audio_steady_credit_release));
 
   return true;
 }
