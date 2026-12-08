@@ -267,21 +267,13 @@ class PosixConditionBase {
   virtual ~PosixConditionBase() = default;
   virtual bool Signal() = 0;
 
-  WaitResult Wait(std::chrono::milliseconds timeout) {
+  virtual WaitResult Wait(std::chrono::milliseconds timeout) {
     bool executed;
     auto predicate = [this] { return this->signaled(); };
-#if REX_PLATFORM_LINUX
-    auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
-    int lock_result = pthread_mutex_lock(native_mutex);
-    if (lock_result == EOWNERDEAD) {
-      pthread_mutex_consistent(native_mutex);
-    } else if (lock_result != 0) {
+    std::unique_lock<std::mutex> lock;
+    if (!LockRobust(lock)) {
       return WaitResult::kFailed;
     }
-    std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
-#else
-    std::unique_lock<std::mutex> lock(mutex_);
-#endif
     if (predicate()) {
       executed = true;
     } else {
@@ -411,6 +403,22 @@ class PosixConditionBase {
   }
 
  protected:
+  bool LockRobust(std::unique_lock<std::mutex>& out_lock) {
+#if REX_PLATFORM_LINUX
+    auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
+    int lock_result = pthread_mutex_lock(native_mutex);
+    if (lock_result == EOWNERDEAD) {
+      pthread_mutex_consistent(native_mutex);
+    } else if (lock_result != 0) {
+      return false;
+    }
+    out_lock = std::unique_lock<std::mutex>(mutex_, std::adopt_lock);
+#else
+    out_lock = std::unique_lock<std::mutex>(mutex_);
+#endif
+    return true;
+  }
+
   inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
   std::condition_variable cond_;
@@ -432,18 +440,111 @@ class PosixCondition<Event> : public PosixConditionBase {
   virtual ~PosixCondition() = default;
 
   bool Signal() override {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
-    signal_ = true;
-    cond_.notify_all();
+    std::unique_lock<std::mutex> lock;
+    if (!LockRobust(lock)) {
+      return false;
+    }
+    if (manual_reset_) {
+      signal_ = true;
+      cond_.notify_all();
+    } else {
+      GrantNextOrSetSignalLocked();
+    }
     return true;
   }
 
   void Reset() {
-    auto lock = std::unique_lock<std::mutex>(mutex_);
+    std::unique_lock<std::mutex> lock;
+    if (!LockRobust(lock)) {
+      return;
+    }
     signal_ = false;
   }
 
+  WaitResult Wait(std::chrono::milliseconds timeout) override {
+    if (manual_reset_) {
+      return PosixConditionBase::Wait(timeout);
+    }
+
+    std::unique_lock<std::mutex> lock;
+    if (!LockRobust(lock)) {
+      return WaitResult::kFailed;
+    }
+
+    // Fast path: an unreserved signal is already pending.
+    if (signal_) {
+      signal_ = false;
+      return WaitResult::kSuccess;
+    }
+    if (timeout <= std::chrono::milliseconds::zero()) {
+      return WaitResult::kTimeout;
+    }
+
+    // Queue for direct FIFO hand-off so a releasing thread that immediately
+    // re-enters cannot steal the signal intended for an already-waiting thread
+    // (matches NT/Xbox 360 KeSetEvent on synchronization events).
+    const uint64_t ticket = ++next_ticket_;
+    waiting_tickets_.push_back(ticket);
+
+    // Declared after `lock` so destruction runs while `mutex_` is held, even
+    // if this thread is cancelled via pthread_cancel while blocked in cond_.
+    struct WaiterGuard {
+      PosixCondition<Event>* self;
+      uint64_t ticket;
+      bool consumed = false;
+      ~WaiterGuard() {
+        if (consumed) {
+          return;
+        }
+        auto wait_it =
+            std::find(self->waiting_tickets_.begin(), self->waiting_tickets_.end(), ticket);
+        if (wait_it != self->waiting_tickets_.end()) {
+          self->waiting_tickets_.erase(wait_it);
+          return;
+        }
+        auto grant_it =
+            std::find(self->granted_tickets_.begin(), self->granted_tickets_.end(), ticket);
+        if (grant_it != self->granted_tickets_.end()) {
+          self->granted_tickets_.erase(grant_it);
+          self->GrantNextOrSetSignalLocked();
+        }
+      }
+    } guard{this, ticket};
+
+    auto is_granted = [&] {
+      return std::find(granted_tickets_.begin(), granted_tickets_.end(), ticket) !=
+             granted_tickets_.end();
+    };
+    bool granted = false;
+    if (timeout == std::chrono::milliseconds::max()) {
+      cond_.wait(lock, is_granted);
+      granted = true;
+    } else {
+      granted = cond_.wait_for(lock, timeout, is_granted);
+    }
+
+    if (granted) {
+      auto grant_it = std::find(granted_tickets_.begin(), granted_tickets_.end(), ticket);
+      if (grant_it != granted_tickets_.end()) {
+        granted_tickets_.erase(grant_it);
+      }
+      guard.consumed = true;
+      return WaitResult::kSuccess;
+    }
+    return WaitResult::kTimeout;
+  }
+
  private:
+  void GrantNextOrSetSignalLocked() {
+    if (!waiting_tickets_.empty()) {
+      granted_tickets_.push_back(waiting_tickets_.front());
+      waiting_tickets_.erase(waiting_tickets_.begin());
+    } else {
+      signal_ = true;
+    }
+    cond_.notify_all();
+  }
+
   inline bool signaled() const override { return signal_; }
   inline void post_execution() override {
     if (!manual_reset_) {
@@ -452,6 +553,9 @@ class PosixCondition<Event> : public PosixConditionBase {
   }
   bool signal_;
   const bool manual_reset_;
+  uint64_t next_ticket_ = 0;
+  std::vector<uint64_t> waiting_tickets_;
+  std::vector<uint64_t> granted_tickets_;
 };
 
 template <>
