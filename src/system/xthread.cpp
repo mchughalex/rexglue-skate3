@@ -36,18 +36,13 @@
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
 
-#if REX_PLATFORM_WIN32
-constexpr bool kDefaultIgnoreThreadPriorities = false;
-#else
-// POSIX set_priority uses SCHED_FIFO, which fails with EPERM for unprivileged
-// users and risks starving host threads on RT-privileged systems.
-constexpr bool kDefaultIgnoreThreadPriorities = true;
-#endif
-
-REXCVAR_DEFINE_BOOL(ignore_thread_priorities, kDefaultIgnoreThreadPriorities, "Kernel",
-                    "Ignores game-specified thread priorities (Skate 3 raises its audio, "
-                    "streaming and file threads; ignoring that leaves them at normal "
-                    "priority against background load)");
+// Default true on all platforms: on POSIX set_priority uses SCHED_FIFO
+// (EPERM or host starvation), and on Windows raising guest file/timer/sim
+// threads above normal preempts the normal-priority guest render thread and
+// GPU command processor, causing multi-frame stalls. Host audio workers and
+// the SDL audio pacer manage their own elevated priority.
+REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
+                    "Ignores game-specified thread priorities");
 
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
@@ -836,18 +831,16 @@ void XThread::SetPriority(int32_t increment) {
   kthread->priority = static_cast<uint8_t>(std::clamp(increment, 0, 31));
 
   // KeSetBasePriorityThread increments follow SetThreadPriority semantics:
-  // +1 above-normal, +2 highest, >= +15 saturates to time-critical (Skate 3
-  // sets its RwAudioCore Dac audio thread to 16 - flattening that to host
-  // normal made it lose its ~5ms deadline against the emulation threads,
-  // which surfaced as silent-block audio crackle).
-  // (+2 is highest, as the comment says: Skate 3's simulation tick loop and
-  // file threads ask +2; mapped to above normal they woke late under load.)
+  // +1..+2 above-normal, >= +15 saturates to time-critical (Skate 3 sets
+  // its RwAudioCore Dac audio thread to +16 - keeping only >= +15 at
+  // kHighest preserves console priority bands so +2 file/sim threads do
+  // not preempt host audio workers, the audio pacer, or GPU/render threads).
   int32_t target_priority = 0;
-  if (increment >= 2) {
+  if (increment >= 15) {
     target_priority = rex::thread::ThreadPriority::kHighest;
   } else if (increment >= 1) {
     target_priority = rex::thread::ThreadPriority::kAboveNormal;
-  } else if (increment <= -2) {
+  } else if (increment <= -15) {
     target_priority = rex::thread::ThreadPriority::kLowest;
   } else if (increment <= -1) {
     target_priority = rex::thread::ThreadPriority::kBelowNormal;
