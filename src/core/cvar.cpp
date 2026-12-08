@@ -17,12 +17,16 @@
 #include <locale>
 #include <mutex>
 #include <sstream>
+#include <chrono>
+#include <thread>
 #include <unordered_map>
 
 #include <CLI/CLI.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
 
 #include <toml++/toml.hpp>
 
@@ -205,12 +209,28 @@ void WriteConfigTable(std::ostream& out, const toml::table& config) {
   }
 }
 
+std::ifstream OpenConfigForRead(const std::filesystem::path& config_path) {
+  std::ifstream file(config_path, std::ios::binary);
+#if REX_PLATFORM_WIN32
+  for (int attempt = 0; !file.is_open() && attempt < 4; ++attempt) {
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(config_path, exists_ec) || exists_ec) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    file.clear();
+    file.open(config_path, std::ios::binary);
+  }
+#endif
+  return file;
+}
+
 bool WriteConfigFile(const std::filesystem::path& config_path, const toml::table& config) {
   if (auto parent = config_path.parent_path(); !parent.empty()) {
     std::error_code ec;
     std::filesystem::create_directories(parent, ec);
     if (ec) {
-      REXLOG_ERROR("SaveConfig: failed to create {}: {}", parent.string(), ec.message());
+      REXLOG_ERROR("SaveConfig: failed to create {}: {}", rex::path_to_utf8(parent), ec.message());
       return false;
     }
   }
@@ -223,14 +243,14 @@ bool WriteConfigFile(const std::filesystem::path& config_path, const toml::table
   {
     std::ofstream file(temp_path, std::ios::trunc);
     if (!file) {
-      REXLOG_ERROR("SaveConfig: failed to open {}", temp_path.string());
+      REXLOG_ERROR("SaveConfig: failed to open {}", rex::path_to_utf8(temp_path));
       return false;
     }
     file << "# Auto-generated cvar configuration\n";
     WriteConfigTable(file, config);
     file.flush();
     if (!file) {
-      REXLOG_ERROR("SaveConfig: failed to write {}", temp_path.string());
+      REXLOG_ERROR("SaveConfig: failed to write {}", rex::path_to_utf8(temp_path));
       std::error_code ec;
       std::filesystem::remove(temp_path, ec);
       return false;
@@ -238,8 +258,16 @@ bool WriteConfigFile(const std::filesystem::path& config_path, const toml::table
   }
   std::error_code ec;
   std::filesystem::rename(temp_path, config_path, ec);
+#if REX_PLATFORM_WIN32
+  for (int attempt = 0; ec && attempt < 4; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ec.clear();
+    std::filesystem::rename(temp_path, config_path, ec);
+  }
+#endif
   if (ec) {
-    REXLOG_ERROR("SaveConfig: failed to replace {}: {}", config_path.string(), ec.message());
+    REXLOG_ERROR("SaveConfig: failed to replace {}: {}", rex::path_to_utf8(config_path),
+                 ec.message());
     std::error_code remove_ec;
     std::filesystem::remove(temp_path, remove_ec);
     return false;
@@ -659,19 +687,29 @@ std::vector<std::string> Init(int argc, char** argv) {
 }
 
 void LoadConfig(const std::filesystem::path& config_path) {
-  if (!std::filesystem::exists(config_path)) {
-    REXLOG_DEBUG("Config file not found: {}", config_path.string());
+  std::error_code exists_ec;
+  if (!std::filesystem::exists(config_path, exists_ec)) {
+    REXLOG_DEBUG("Config file not found: {}", rex::path_to_utf8(config_path));
+    return;
+  }
+
+  const std::string utf8_path = rex::path_to_utf8(config_path);
+  std::ifstream file = OpenConfigForRead(config_path);
+  if (!file.is_open()) {
+    REXLOG_ERROR("Failed to open config {}", utf8_path);
     return;
   }
 
   try {
-    auto config = toml::parse_file(config_path.string());
+    auto config = toml::parse(file, utf8_path);
     ApplyTomlTable(config, "");
     ApplyCommandLineOverrides();
     ApplyEnvironment();
-    REXLOG_INFO("Loaded config from {}", config_path.string());
+    REXLOG_INFO("Loaded config from {}", utf8_path);
   } catch (const toml::parse_error& err) {
-    REXLOG_ERROR("Failed to parse config {}: {}", config_path.string(), err.what());
+    REXLOG_ERROR("Failed to parse config {}: {}", utf8_path, err.what());
+  } catch (const std::exception& err) {
+    REXLOG_ERROR("Failed to load config {}: {}", utf8_path, err.what());
   }
 }
 
@@ -722,7 +760,7 @@ void SaveConfig(const std::filesystem::path& config_path) {
     }
 
     if (WriteConfigFile(config_path, config)) {
-      REXLOG_INFO("Saved config to {}", config_path.string());
+      REXLOG_INFO("Saved config to {}", rex::path_to_utf8(config_path));
     }
   } catch (const std::exception& e) {
     REXLOG_ERROR("SaveConfig: {}", e.what());
@@ -742,12 +780,19 @@ void SaveConfigValues(const std::filesystem::path& config_path,
     // anyway, and rewriting it from the current cvar values is the only way
     // persistence can recover.
     toml::table config;
-    if (std::filesystem::exists(config_path)) {
-      try {
-        config = toml::parse_file(config_path.string());
-      } catch (const toml::parse_error& err) {
-        REXLOG_WARN("SaveConfigValues: existing config {} is malformed ({}), rewriting it",
-                    config_path.string(), err.description());
+    const std::string utf8_path = rex::path_to_utf8(config_path);
+    std::error_code exists_ec;
+    if (std::filesystem::exists(config_path, exists_ec)) {
+      std::ifstream file = OpenConfigForRead(config_path);
+      if (!file.is_open()) {
+        REXLOG_WARN("SaveConfigValues: could not open existing config {}, rewriting it", utf8_path);
+      } else {
+        try {
+          config = toml::parse(file, utf8_path);
+        } catch (const toml::parse_error& err) {
+          REXLOG_WARN("SaveConfigValues: existing config {} is malformed ({}), rewriting it",
+                      utf8_path, err.description());
+        }
       }
     }
 
@@ -770,7 +815,7 @@ void SaveConfigValues(const std::filesystem::path& config_path,
     }
 
     if (WriteConfigFile(config_path, config)) {
-      REXLOG_INFO("Saved config to {}", config_path.string());
+      REXLOG_INFO("Saved config to {}", utf8_path);
     }
   } catch (const std::exception& e) {
     REXLOG_ERROR("SaveConfig: {}", e.what());

@@ -26,6 +26,7 @@
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
 
+#include <rex/filesystem.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
@@ -86,7 +87,7 @@ std::filesystem::path ShaderCachePath(const nrhi::ShaderDesc& desc,
   std::snprintf(name, sizeof(name), "%016llx%016llx.dxbc",
                 static_cast<unsigned long long>(h1),
                 static_cast<unsigned long long>(h2));
-  return std::filesystem::path(dir) / name;
+  return rex::to_path(dir) / name;
 }
 
 ID3DBlob* TryLoadCachedBlob(const std::filesystem::path& path) {

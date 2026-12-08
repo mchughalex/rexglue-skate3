@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,6 +26,7 @@
 
 #include <imgui.h>
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/audio/audio_driver.h>
 #include <rex/platform.h>
@@ -906,10 +908,18 @@ void SaveSimpleSettingsConfig(const std::filesystem::path& config_path) {
 }
 
 void EnsureSimpleSettingsConfig(const std::filesystem::path& config_path) {
-  bool should_save = !std::filesystem::exists(config_path);
+  std::error_code exists_ec;
+  bool should_save = !std::filesystem::exists(config_path, exists_ec);
   if (!should_save) {
+    const std::string utf8_path = rex::path_to_utf8(config_path);
+    std::ifstream file(config_path, std::ios::binary);
+    if (!file.is_open()) {
+      REXLOG_WARN("EnsureSimpleSettingsConfig: could not open {}, preserving existing file",
+                  utf8_path);
+      return;
+    }
     try {
-      auto config = toml::parse_file(config_path.string());
+      auto config = toml::parse(file, utf8_path);
       for (std::string_view name : GetSimpleSettingsCvars()) {
         if (!config.contains(name)) {
           should_save = true;

@@ -13,6 +13,7 @@
 #include <cctype>
 #include <charconv>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -23,10 +24,18 @@
 #include <toml++/toml.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
 
 #if REX_PLATFORM_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
 #include <spdlog/sinks/msvc_sink.h>
 #else
 #include <spdlog/sinks/stdout_sinks.h>
@@ -75,6 +84,39 @@ bool g_initialized = false;
 std::mutex g_mutex;
 LogConfig g_config;
 
+std::string PathToSpdlogFilename(const std::filesystem::path& path) {
+  if (path.empty()) {
+    return {};
+  }
+#if REX_PLATFORM_WIN32
+  try {
+    return path.string();
+  } catch (const std::exception&) {
+    // spdlog opens narrow paths with _fsopen (active ANSI code page). When the
+    // log directory contains characters outside the active code page, fall back
+    // to the directory's 8.3 short path so logging still works instead of
+    // aborting startup.
+    auto parent = path.parent_path();
+    if (!parent.empty()) {
+      DWORD needed = GetShortPathNameW(parent.c_str(), nullptr, 0);
+      if (needed > 0) {
+        std::wstring short_parent(needed, L'\0');
+        DWORD written = GetShortPathNameW(parent.c_str(), short_parent.data(), needed);
+        if (written > 0 && written < needed) {
+          short_parent.resize(written);
+          try {
+            return (std::filesystem::path(short_parent) / path.filename()).string();
+          } catch (const std::exception&) {}
+        }
+      }
+    }
+    return {};
+  }
+#else
+  return path.string();
+#endif
+}
+
 std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_dir,
                                             std::string_view app_name) {
   // Unwritable logs dir (read-only volume, macOS app translocation): return
@@ -90,7 +132,7 @@ std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_di
   for (const auto& entry : std::filesystem::directory_iterator(logs_dir, ec)) {
     if (!entry.is_regular_file())
       continue;
-    auto stem = entry.path().stem().string();
+    auto stem = rex::path_to_utf8(entry.path().stem());
     if (!stem.starts_with(prefix))
       continue;
     auto num_str = stem.substr(prefix.size());
@@ -246,11 +288,11 @@ void InitLogging(const LogConfig& config) {
   // File sink (rotating) with sequential naming fallback
   std::string resolved_path;
   if (config.log_file) {
-    resolved_path = config.log_file;
+    resolved_path = PathToSpdlogFilename(rex::to_path(config.log_file));
   } else if (!config.app_name.empty()) {
     auto log_dir = config.log_dir.empty() ? std::filesystem::current_path() / "logs"
-                                          : std::filesystem::path(config.log_dir);
-    resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
+                                          : rex::to_path(config.log_dir);
+    resolved_path = PathToSpdlogFilename(NextSequentialLogPath(log_dir, config.app_name));
   }
   if (!resolved_path.empty()) {
     try {
@@ -574,11 +616,16 @@ LogConfig BuildLogConfig(const char* log_file, const std::string& cli_level,
 std::map<std::string, std::string> ParseCategoryLevelsFromConfig(
     const std::filesystem::path& config_path) {
   std::map<std::string, std::string> result;
-  if (!std::filesystem::exists(config_path))
+  std::error_code exists_ec;
+  if (!std::filesystem::exists(config_path, exists_ec))
+    return result;
+
+  std::ifstream file(config_path, std::ios::binary);
+  if (!file.is_open())
     return result;
 
   try {
-    auto config = toml::parse_file(config_path.string());
+    auto config = toml::parse(file, rex::path_to_utf8(config_path));
     auto* log_table = config["log"].as_table();
     if (!log_table)
       return result;
