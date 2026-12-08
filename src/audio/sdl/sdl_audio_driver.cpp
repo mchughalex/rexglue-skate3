@@ -26,10 +26,10 @@
 #include <SDL3/SDL.h>
 #include <rex/platform.h>
 
-#include <algorithm>
-#include <chrono>
 #if REX_PLATFORM_LINUX
 #include <pthread.h>
+#elif REX_PLATFORM_WIN32
+#include <windows.h>
 #endif
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
@@ -477,6 +477,10 @@ void SDLAudioDriver::StopSteadyPacer() {
 void SDLAudioDriver::SteadyPacerThreadMain() {
 #if REX_PLATFORM_LINUX
   pthread_setname_np(pthread_self(), "Audio Pacer");
+#elif REX_PLATFORM_WIN32
+  // Keep the 5.33 ms credit pacer ahead of busy emulation/file threads so
+  // guest audio credits are never starved during streaming bursts.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #endif
   using clock = std::chrono::steady_clock;
   // One guest frame period, 0.5% short: the pacer can never release more than
@@ -488,8 +492,10 @@ void SDLAudioDriver::SteadyPacerThreadMain() {
   // cannot turn back into the burst this pacer exists to remove.
   constexpr int64_t kMaxCreditsPerWake = 4;
   constexpr int64_t kResyncAfterPeriods = 20;
+  constexpr int64_t kMaxCatchupBudget = 16;
 
   auto next = clock::now() + period;
+  int64_t catchup_budget = 0;
   std::unique_lock<std::mutex> lock(steady_mutex_);
   while (steady_running_) {
     steady_cv_.wait_until(lock, next, [this] { return !steady_running_; });
@@ -505,6 +511,7 @@ void SDLAudioDriver::SteadyPacerThreadMain() {
           steady_pending_.fetch_add(owed, std::memory_order_relaxed);
         }
       }
+      catchup_budget = 0;
       next = now + period;
       continue;
     }
@@ -513,15 +520,29 @@ void SDLAudioDriver::SteadyPacerThreadMain() {
       due += (now - next) / period;
     }
     if (due > kResyncAfterPeriods) {
-      next = now;
-      due = 1;
+      // Woke far behind (e.g. a hitch or system sleep): resync the clock and
+      // drain the remainder smoothly at 2x cadence via catchup_budget instead
+      // of bursting or leaving owed credits trapped in steady_pending_.
+      catchup_budget = std::min(catchup_budget + (due - kMaxCreditsPerWake), kMaxCatchupBudget);
+      next = now + period;
+      due = kMaxCreditsPerWake;
+    } else {
+      next += period * due;
+      if (due > kMaxCreditsPerWake) {
+        catchup_budget = std::min(catchup_budget + (due - kMaxCreditsPerWake), kMaxCatchupBudget);
+        due = kMaxCreditsPerWake;
+      } else if (due == 1 && catchup_budget > 0) {
+        ++due;
+        --catchup_budget;
+      }
     }
-    if (const uint64_t take = TakeSteadyCredits(uint64_t(std::min(due, kMaxCreditsPerWake)))) {
+    if (const uint64_t take = TakeSteadyCredits(uint64_t(due))) {
       if (!semaphore_->Release(int(take), nullptr)) {
         steady_pending_.fetch_add(take, std::memory_order_relaxed);
       }
+    } else {
+      catchup_budget = 0;
     }
-    next += period * due;
   }
 }
 
