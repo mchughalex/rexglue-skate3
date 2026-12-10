@@ -60,6 +60,7 @@ class VulkanDevice {
     uint32_t maxImageArrayLayers = 256;
     uint32_t maxStorageBufferRange = uint32_t(1) << 27;
     uint32_t maxSamplerAllocationCount = 4000;
+    uint32_t maxBoundDescriptorSets = 4;
     uint32_t maxPerStageDescriptorSamplers = 16;
     uint32_t maxPerStageDescriptorStorageBuffers = 4;
     uint32_t maxPerStageDescriptorSampledImages = 16;
