@@ -68,7 +68,7 @@ if(WIN32)
         window_win.cpp
         windowed_app_context_win.cpp
     )
-elseif(APPLE)
+elseif(APPLE OR REXGLUE_LINUX_SDL_WINDOW)
     set(REXUI_PLATFORM_SOURCES
         surface_sdl.cpp
         window_sdl.cpp
@@ -154,8 +154,11 @@ if(WIN32)
         dxgi
         dxguid
     )
-elseif(APPLE)
+elseif(APPLE OR REXGLUE_LINUX_SDL_WINDOW)
     target_link_libraries(rexui PUBLIC SDL3::SDL3)
+    if(REXGLUE_LINUX_SDL_WINDOW)
+        target_compile_definitions(rexui PRIVATE REX_LINUX_SDL_WINDOW=1)
+    endif()
 else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GTK3 REQUIRED gtk+-3.0)

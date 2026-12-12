@@ -26,6 +26,12 @@ int main(int argc, char** argv) {
   SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, "1");
 #endif
 
+#if REX_PLATFORM_GNU_LINUX
+  // SDL turns SIGINT/SIGTERM into SDL_EVENT_QUIT, which skips the window-close
+  // path (title termination) and leaves shutdown joining a live guest thread.
+  // Keep the default signal behavior, as with the GTK backend.
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#endif
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     std::fprintf(stderr, "Failed to initialize SDL video: %s\n", SDL_GetError());
     return EXIT_FAILURE;
@@ -62,6 +68,11 @@ int main(int argc, char** argv) {
   }
 
   rex::ShutdownLogging();
+#if REX_PLATFORM_GNU_LINUX
+  // Guest threads that could not be cancelled may still be running; global
+  // static destruction under them can turn a clean quit into an abort.
+  std::_Exit(result);
+#endif
   SDL_Quit();
   return result;
 }

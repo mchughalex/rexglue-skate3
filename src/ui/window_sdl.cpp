@@ -427,6 +427,9 @@ bool SDLWindow::OpenImpl() {
   if (IsFullscreen()) {
     flags |= SDL_WINDOW_FULLSCREEN;
   }
+#if REX_PLATFORM_GNU_LINUX
+  flags |= SDL_WINDOW_VULKAN;
+#endif
 
   window_ = SDL_CreateWindow(GetTitle().c_str(), int(GetDesiredLogicalWidth()),
                              int(GetDesiredLogicalHeight()), flags);
@@ -437,6 +440,7 @@ bool SDLWindow::OpenImpl() {
 
   WindowMap().emplace(SDL_GetWindowID(window_), this);
 
+#if REX_PLATFORM_MAC
   metal_view_ = SDL_Metal_CreateView(window_);
   if (!metal_view_) {
     REXLOG_ERROR("SDLWindow: Failed to create Metal view: {}", SDL_GetError());
@@ -455,6 +459,7 @@ bool SDLWindow::OpenImpl() {
     window_ = nullptr;
     return false;
   }
+#endif
 
   dpi_ = QueryDpi();
   SDL_ShowWindow(window_);
@@ -541,10 +546,17 @@ void SDLWindow::FocusImpl() {
 }
 
 std::unique_ptr<Surface> SDLWindow::CreateSurfaceImpl(Surface::TypeFlags allowed_types) {
+#if REX_PLATFORM_GNU_LINUX
+  if (!(allowed_types & Surface::kTypeFlag_SDLWindow)) {
+    return nullptr;
+  }
+  return std::make_unique<SDLWindowSurface>(window_);
+#else
   if (!(allowed_types & Surface::kTypeFlag_SDLMetalView)) {
     return nullptr;
   }
   return std::make_unique<SDLMetalViewSurface>(window_, metal_view_, metal_layer_);
+#endif
 }
 
 void SDLWindow::RequestPaintImpl() {

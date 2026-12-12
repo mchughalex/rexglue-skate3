@@ -39,6 +39,11 @@
 #endif
 #if REX_PLATFORM_GNU_LINUX
 #include <rex/ui/surface_gnulinux.h>
+#if REX_LINUX_SDL_WINDOW
+#include <rex/ui/surface_sdl.h>
+
+#include <SDL3/SDL_vulkan.h>
+#endif
 #endif
 #if REX_PLATFORM_MAC
 #include <rex/ui/surface_sdl.h>
@@ -503,6 +508,11 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
   if (instance_extensions.ext_KHR_xcb_surface) {
     type_flags |= Surface::kTypeFlag_XcbWindow;
   }
+#if REX_LINUX_SDL_WINDOW
+  if (instance_extensions.ext_KHR_xlib_surface || instance_extensions.ext_KHR_wayland_surface) {
+    type_flags |= Surface::kTypeFlag_SDLWindow;
+  }
+#endif
 #endif
 #if REX_PLATFORM_MAC
   if (instance_extensions.ext_EXT_metal_surface) {
@@ -898,6 +908,17 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
         vulkan_surface_create_result = ifn.vkCreateXcbSurfaceKHR(
             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
       } break;
+#if REX_LINUX_SDL_WINDOW
+      case Surface::kTypeIndex_SDLWindow: {
+        auto& sdl_window_surface = static_cast<const SDLWindowSurface&>(new_surface);
+        if (!SDL_Vulkan_CreateSurface(sdl_window_surface.window(), instance, nullptr,
+                                      &paint_context_.vulkan_surface)) {
+          REXLOG_ERROR("VulkanPresenter: SDL_Vulkan_CreateSurface failed: {}", SDL_GetError());
+          return SurfacePaintConnectResult::kFailureSurfaceUnusable;
+        }
+        vulkan_surface_create_result = VK_SUCCESS;
+      } break;
+#endif
 #endif
 #if REX_PLATFORM_WIN32
       case Surface::kTypeIndex_Win32Hwnd: {

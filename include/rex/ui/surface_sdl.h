@@ -27,5 +27,20 @@ class SDLMetalViewSurface final : public Surface {
   void* metal_layer_;
 };
 
+// Plain SDL window; the Vulkan surface comes from SDL_Vulkan_CreateSurface.
+class SDLWindowSurface final : public Surface {
+ public:
+  explicit SDLWindowSurface(SDL_Window* window) : window_(window) {}
+
+  TypeIndex GetType() const override { return kTypeIndex_SDLWindow; }
+  SDL_Window* window() const { return window_; }
+
+ protected:
+  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override;
+
+ private:
+  SDL_Window* window_;
+};
+
 }  // namespace ui
 }  // namespace rex
