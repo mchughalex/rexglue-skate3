@@ -25,6 +25,7 @@
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
+#include <rex/graphics/app_readback.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
@@ -104,6 +105,16 @@ class ScopedDrawStageTimer {
 // runtime-gated rex::perf::cpu_profile attribution (gpu_cpu_profile cvar).
 #define REX_D3D12_DRAW_STAGE_TIMER(counter_id) PROFILE_SCOPE_COUNTER(counter_id)
 #endif
+
+// The Vulkan app readback pass key (VulkanCommandProcessor::GuestPassKey): bit 63, surface pitch, MSAA,
+// color 0 format and EDRAM base.
+uint64_t D3D12AppReadbackPassKey(const RegisterFile& regs) {
+  const auto surface = regs.Get<reg::RB_SURFACE_INFO>();
+  const auto color = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+  return (uint64_t(1) << 63) | (uint64_t(surface.surface_pitch) << 32) |
+         (uint64_t(uint32_t(surface.msaa_samples)) << 28) | (uint64_t(uint32_t(color.color_format)) << 16) |
+         uint64_t(color.color_base | (color.color_base_bit_11 << 11));
+}
 
 }  // namespace
 
@@ -2546,7 +2557,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     }
 #endif
     if (ShouldSuppressEmulatedDraws() &&
-        ShouldSuppressPassAtPitch(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch)) {
+        ShouldSuppressPassAtPitch(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch) &&
+        !AppReadbackPassResolve(D3D12AppReadbackPassKey(regs),
+                                uint32_t(regs[XE_GPU_REG_RB_COPY_DEST_BASE]), frame_current_)) {
+      // App readback passes (app_readback.h) keep their resolves, as on Vulkan.
       // Native output active: skip the resolves of SUPPRESSED passes; their
       // draws left garbage in EDRAM, and copying it out would overwrite
       // guest texture payloads the native renderer still samples. Passes
@@ -2642,15 +2656,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // composition mid-gameplay is covered by the same rule.
   if (!memexport_used && ShouldSuppressEmulatedDraws()) {
     const uint32_t pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch;
+    // App readback passes (app_readback.h; mirrors the Vulkan gate): a suppressed pass whose resolves
+    // fill an app-registered range draws whole, depth-only draws included.
+    bool app_pass = false;
     if (ShouldSuppressPassAtPitch(pitch)) {
-      return true;
+      app_pass = AppReadbackPassDraw(D3D12AppReadbackPassKey(regs), frame_current_);
+      if (!app_pass) {
+        return true;
+      }
     }
     // Depth/stencil-only draws (no pixel shader) inside the EXEMPT passes:
     // shadow-map casters and z-prepasses whose output feeds only the
     // suppressed scene passes (the native renderer builds its own shadows).
     // Mirrors the Vulkan gate, where this stream was the dominant remaining
     // emulated GPU cost (the bimodal-FPS slow state).
-    if (pixel_shader == nullptr && ShouldSuppressExemptDepthOnlyDraws()) {
+    if (!app_pass && pixel_shader == nullptr && ShouldSuppressExemptDepthOnlyDraws()) {
       return true;
     }
     // Census of the passes still EXECUTING under suppression (each distinct
@@ -3352,7 +3372,10 @@ bool D3D12CommandProcessor::IssueCopy() {
   // of gameplay/scaling state.
   const bool force_readback_window =
       REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0;
-  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
+  // App-registered ranges (app_readback.h) take the readback path in gameplay too (as on Vulkan).
+  const bool app_range =
+      AppResolveReadbackRangeContains(uint32_t(register_file_->values[XE_GPU_REG_RB_COPY_DEST_BASE]));
+  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window && !app_range &&
       gameplay_state_active) {
     uint32_t written_address, written_length;
     // Time the whole resolve (render target dump, copy and clear) for the GPU
@@ -3451,7 +3474,11 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
                                           : " (above window cap - GPU only)");
       }
     }
-    if (!force_preview_readback && !force_window_cpu_copy) {
+    // App-registered range (rex/graphics/app_readback.h).
+    const bool app_range_cpu_copy =
+        !force_preview_readback && !force_window_cpu_copy &&
+        AppResolveReadbackWanted(written_address, written_length, frame_current_);
+    if (!force_preview_readback && !force_window_cpu_copy && !app_range_cpu_copy) {
       return true;
     }
     readback_mode = ReadbackResolveMode::kFull;
@@ -3649,6 +3676,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
+      NoteAppResolveReadbackCopy(written_address);
     }
   }
 

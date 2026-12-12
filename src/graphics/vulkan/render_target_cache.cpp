@@ -1408,6 +1408,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                                       bool debug_log_team_profile_background_trace) {
   written_address_out = 0;
   written_length_out = 0;
+  // Read (and reset) first: every return below must consume it.
+  const bool clear_only = std::exchange(next_resolve_clear_only_, false);
+  const bool record_only = std::exchange(next_resolve_record_only_, false) && clear_only;
+  if (clear_only) {
+    last_clear_only_resolve_ = ResolveClearSamples();
+  }
 
   bool draw_resolution_scaled = IsDrawResolutionScaled();
 
@@ -1416,6 +1422,51 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                                  draw_resolution_scale_y(), IsFixedRG16TruncatedToMinus1To1(),
                                  IsFixedRGBA16TruncatedToMinus1To1(), resolve_info)) {
     return false;
+  }
+
+  // A clear-only resolve's clear in EDRAM sample space (last_clear_only_resolve): the depth and colour
+  // regions share the rectangle and the base offset (32bpp colour only).
+  if (clear_only && resolve_info.coordinate_info.width_div_8 && resolve_info.height_div_8) {
+    ResolveClearSamples& record = last_clear_only_resolve_;
+    const bool clear_depth = resolve_info.IsClearingDepth();
+    const bool clear_color =
+        resolve_info.IsClearingColor() && !resolve_info.color_edram_info.format_is_64bpp;
+    const draw_util::ResolveEdramInfo& edram_info =
+        clear_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+    if ((clear_depth || clear_color) && edram_info.pitch_tiles) {
+      const uint32_t base_offset_tiles =
+          edram_info.base_tiles -
+          (clear_depth ? resolve_info.depth_original_base : resolve_info.color_original_base);
+      const uint32_t base_offset_rows = base_offset_tiles / edram_info.pitch_tiles;
+      const uint32_t msaa_samples_x_log2 =
+          uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k4X);
+      const uint32_t msaa_samples_y_log2 =
+          uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k2X);
+      record.depth = clear_depth;
+      record.color = clear_color;
+      record.depth_base = resolve_info.depth_original_base;
+      record.color_base = resolve_info.color_original_base;
+      record.pitch_tiles = edram_info.pitch_tiles;
+      record.msaa_samples = uint32_t(edram_info.msaa_samples);
+      record.depth_format = resolve_info.depth_edram_info.format;
+      record.color_format = resolve_info.color_edram_info.format;
+      record.x_samples =
+          (base_offset_tiles - base_offset_rows * edram_info.pitch_tiles) *
+              xenos::kEdramTileWidthSamples +
+          ((uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8) << 3) << msaa_samples_x_log2);
+      record.y_samples =
+          base_offset_rows * xenos::kEdramTileHeightSamples +
+          ((uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8) << 3) << msaa_samples_y_log2);
+      record.width_samples = (uint32_t(resolve_info.coordinate_info.width_div_8) << 3)
+                             << msaa_samples_x_log2;
+      record.height_samples = (resolve_info.height_div_8 << 3) << msaa_samples_y_log2;
+      record.depth_value = resolve_info.rb_depth_clear;
+      record.color_value =
+          resolve_info.rb_color_clear | (uint64_t(resolve_info.rb_color_clear_lo) << 32);
+    }
+  }
+  if (record_only) {
+    return true;
   }
 
   // Nothing to copy/clear.
@@ -1428,9 +1479,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   const VkDevice device = vulkan_device->device();
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
 
-  // Copying.
+  // Copying (skipped for a clear-only resolve: SetNextResolveClearOnly).
   bool copied = false;
-  if (resolve_info.copy_dest_extent_length) {
+  if (resolve_info.copy_dest_extent_length && !clear_only) {
     draw_util::ResolveCopyShaderConstants copy_shader_constants;
     uint32_t copy_group_count_x, copy_group_count_y;
     draw_util::ResolveCopyShaderIndex copy_shader =
@@ -6915,6 +6966,34 @@ VkClearColorValue VulkanRenderTargetCache::GetResolveClearColorValue(
     } break;
   }
   return color_value;
+}
+
+bool VulkanRenderTargetCache::ClearRenderTargetSamples(
+    bool is_depth, uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp,
+    xenos::MsaaSamples msaa_samples, uint32_t guest_format, uint32_t x_samples, uint32_t y_samples,
+    uint32_t width_samples, uint32_t height_samples, uint64_t clear_value, uint32_t* pixels_out) {
+  if (GetPath() != Path::kHostRenderTargets) {
+    return false;
+  }
+  Transfer::Rectangle clear_rectangle;
+  RenderTarget* render_target = nullptr;
+  if (!PrepareHostRenderTargetClearSamples(is_depth, base_tiles, pitch_tiles_at_32bpp,
+                                           msaa_samples, guest_format, x_samples, y_samples,
+                                           width_samples, height_samples, clear_rectangle,
+                                           render_target, clear_transfers_[0]) ||
+      !render_target) {
+    return false;
+  }
+  command_processor_.BeginGpuTimestampedRegion(rex::perf::DrawBucket::kCopyDump);
+  PerformTransfersAndResolveClears(1, &render_target, clear_transfers_, &clear_value,
+                                   &clear_rectangle);
+  if (pixels_out) {
+    pixels_out[0] = clear_rectangle.x_pixels;
+    pixels_out[1] = clear_rectangle.y_pixels;
+    pixels_out[2] = clear_rectangle.width_pixels;
+    pixels_out[3] = clear_rectangle.height_pixels;
+  }
+  return true;
 }
 
 void VulkanRenderTargetCache::DeferResolveClear(VulkanRenderTarget& render_target,

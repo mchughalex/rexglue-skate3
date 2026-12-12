@@ -110,6 +110,43 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                VulkanTextureCache& texture_cache, uint32_t& written_address_out,
                uint32_t& written_length_out,
                bool debug_log_team_profile_background_trace = false);
+  // The next Resolve only performs its clears (no copy into memory): a suppressed pass's resolve whose
+  // clear prepares an app readback pass's render targets (app_readback.h).
+  // record_only: only record the clear (last_clear_only_resolve) and run nothing on the GPU (its own render
+  // targets belong to a suppressed pass; the app pass applies the recorded clear to its own targets).
+  void SetNextResolveClearOnly(bool record_only = false) {
+    next_resolve_clear_only_ = true;
+    next_resolve_record_only_ = record_only;
+  }
+  // The clear of the last clear-only resolve in EDRAM sample space, relative to its render targets'
+  // bases (32bpp colour only), for ClearRenderTargetSamples.
+  struct ResolveClearSamples {
+    bool depth = false;
+    bool color = false;
+    uint32_t depth_base = 0;
+    uint32_t color_base = 0;
+    uint32_t pitch_tiles = 0;  // at 32bpp
+    uint32_t msaa_samples = 0;
+    uint32_t depth_format = 0;
+    uint32_t color_format = 0;
+    uint32_t x_samples = 0;
+    uint32_t y_samples = 0;
+    uint32_t width_samples = 0;
+    uint32_t height_samples = 0;
+    uint32_t depth_value = 0;
+    uint64_t color_value = 0;
+  };
+  const ResolveClearSamples& last_clear_only_resolve() const { return last_clear_only_resolve_; }
+  // Clears an EDRAM sample-space rectangle (relative to the base) of the host render target with the
+  // given base, pitch, sample count and guest format (depth or 32bpp colour) to a raw EDRAM clear value,
+  // moving the tiles' ownership to it: what the tiles hold after a guest clear issued over them at
+  // another sample count or format. Host render target path only; must be in a frame. The cleared
+  // pixel rectangle goes to pixels_out (x, y, width, height) if not null.
+  bool ClearRenderTargetSamples(bool is_depth, uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp,
+                                xenos::MsaaSamples msaa_samples, uint32_t guest_format,
+                                uint32_t x_samples, uint32_t y_samples, uint32_t width_samples,
+                                uint32_t height_samples, uint64_t clear_value,
+                                uint32_t* pixels_out = nullptr);
   void DebugLogLastUpdateRenderTargetsForTeamProfileBackgroundDraw(uint64_t frame) const;
 
   // Returns true if any downloads were submitted to the command processor.
@@ -885,6 +922,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                          uint32_t dump_pitch);
 
   bool gamma_render_target_as_unorm16_ = false;
+  bool next_resolve_clear_only_ = false;  // SetNextResolveClearOnly
+  bool next_resolve_record_only_ = false;
+  ResolveClearSamples last_clear_only_resolve_;
 
   bool depth_unorm24_vulkan_format_supported_ = false;
   bool depth_float24_round_ = false;
