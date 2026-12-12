@@ -989,6 +989,19 @@ class NrDeviceVulkan : public nrhi::Device {
   nrhi::TextureView* CreateTextureView(nrhi::Texture* texture,
                                        const nrhi::TextureViewDesc& desc) override {
     NrProfScope prof_scope(prof_.view_create);
+    return CreateTextureViewUnprofiled(texture, desc);
+  }
+
+  nrhi::TextureView* CreateTextureViewAsync(nrhi::Texture* texture,
+                                            const nrhi::TextureViewDesc& desc) override {
+    // The worker owns this image until it publishes its decode result.
+    // vkCreateImageView records no commands and live_views_ is mutex
+    // protected; the render thread's per-frame profiler is not touched here.
+    return CreateTextureViewUnprofiled(texture, desc);
+  }
+
+  nrhi::TextureView* CreateTextureViewUnprofiled(nrhi::Texture* texture,
+                                                 const nrhi::TextureViewDesc& desc) {
     auto* t = static_cast<NrTextureVulkan*>(texture);
     VkImageViewCreateInfo info = {};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
