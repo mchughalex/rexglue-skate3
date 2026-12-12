@@ -549,6 +549,16 @@ class Device {
   virtual uint64_t CurrentSubmission() const = 0;
   virtual uint64_t CompletedSubmission() const = 0;
 
+  // Optional worker-thread view creation for an exclusively owned texture
+  // (a texture a decode worker just created and filled, before the render
+  // thread sees it). No command recording or descriptor-table allocation.
+  // The caller keeps the texture alive until this returns and retires a
+  // discarded view on the render thread (DestroyDeferred). nullptr means
+  // unsupported or failed: use the render-thread CreateTextureView instead.
+  virtual TextureView* CreateTextureViewAsync(Texture*, const TextureViewDesc&) {
+    return nullptr;
+  }
+
  protected:
   virtual ~Device() = default;
 };
