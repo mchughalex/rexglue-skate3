@@ -134,6 +134,12 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
     // #6.
     requested_extensions.emplace("VK_KHR_xcb_surface",
                                  &vulkan_instance->extensions_.ext_KHR_xcb_surface);
+#if REX_LINUX_SDL_WINDOW
+    requested_extensions.emplace("VK_KHR_xlib_surface",
+                                 &vulkan_instance->extensions_.ext_KHR_xlib_surface);
+    requested_extensions.emplace("VK_KHR_wayland_surface",
+                                 &vulkan_instance->extensions_.ext_KHR_wayland_surface);
+#endif
 #endif
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
     // #9.

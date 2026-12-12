@@ -18,6 +18,8 @@ class SDLWindowedAppContext final : public WindowedAppContext {
   void PlatformQuitFromUIThread() override;
 
   int RunMainLoop();
+  // Drains queued SDL events without blocking, for modal loops that bypass RunMainLoop.
+  void PumpEvents();
 
  private:
   void DispatchEvent(const SDL_Event& event);

@@ -50,6 +50,13 @@ int SDLWindowedAppContext::RunMainLoop() {
   return EXIT_SUCCESS;
 }
 
+void SDLWindowedAppContext::PumpEvents() {
+  SDL_Event event;
+  while (!HasQuitFromUIThread() && SDL_PollEvent(&event)) {
+    DispatchEvent(event);
+  }
+}
+
 void SDLWindowedAppContext::DispatchEvent(const SDL_Event& event) {
   if (event.type == kPendingFunctionsEvent) {
     pending_functions_event_queued_ = false;

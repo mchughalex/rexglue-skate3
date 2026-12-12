@@ -89,6 +89,9 @@ class VulkanInstance {
     bool ext_KHR_surface = false;  // #1
 #ifdef VK_USE_PLATFORM_XCB_KHR
     bool ext_KHR_xcb_surface = false;  // #6
+    // For SDL_Vulkan_CreateSurface (REXGLUE_LINUX_SDL_WINDOW): Xlib on X11, Wayland.
+    bool ext_KHR_xlib_surface = false;     // #5
+    bool ext_KHR_wayland_surface = false;  // #7
 #endif
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
     bool ext_KHR_android_surface = false;  // #9
