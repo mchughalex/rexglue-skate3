@@ -358,7 +358,7 @@ class VulkanPresenter final : public Presenter {
         const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width, uint32_t height,
         VkSwapchainKHR old_swapchain, uint32_t& present_queue_family_out,
         VkFormat& image_format_out, VkExtent2D& image_extent_out, bool& is_fifo_out,
-        bool& ui_surface_unusable_out);
+        bool& is_mailbox_out, bool& ui_surface_unusable_out);
 
     // Destroys the swapchain and its derivatives, nulls `swapchain` and returns
     // the original swapchain object, if it existed, for use as oldSwapchain if
@@ -419,6 +419,11 @@ class VulkanPresenter final : public Presenter {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D swapchain_extent = {};
     bool swapchain_is_fifo = false;
+    bool swapchain_is_mailbox = false;
+    // FIFO swapchain images are acquired with this fence and awaited on the
+    // host (see PaintAndPresentImpl). Created on first use, reset after each
+    // wait; destroyed with the presenter.
+    VkFence acquire_fence = VK_NULL_HANDLE;
     std::vector<VkImage> swapchain_images;
     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
     // One presentation-wait ("draw complete") semaphore per swapchain image,
@@ -501,6 +506,18 @@ class VulkanPresenter final : public Presenter {
   // UI submission tracker with the submission index that can be given to UI
   // drawers (accessible from the UI thread only, at any time).
   VulkanSubmissionTracker ui_submission_tracker_;
+
+  // Mailbox readiness (Presenter::LastGuestFrameReady): after the paint of a
+  // new guest frame, an empty submission signals one of the observer's
+  // fences once all earlier work (the guest frame and its paint) is done on
+  // the GPU; the observer thread timestamps the signal. Painting threads only
+  // (created on first use, joined before the device goes away).
+  struct ReadyObserver;
+  struct ReadyObserverDeleter {
+    void operator()(ReadyObserver* observer) const;  // defined with ReadyObserver
+  };
+  std::unique_ptr<ReadyObserver, ReadyObserverDeleter> ready_observer_;
+  uint64_t ready_last_refresher_submission_ = 0;
 
   // Accessible only by painting and by surface connection lifetime management
   // (ConnectOrReconnectPaintingToSurfaceFromUIThread,

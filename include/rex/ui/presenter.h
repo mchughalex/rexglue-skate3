@@ -370,6 +370,25 @@ class Presenter {
     uint64_t frame_count = 0;
   };
   GuestFrameStats GetGuestFrameStats() const;
+  // How the connected surface presents (process-wide, any thread; kUnknown
+  // while unconnected or for backends that don't report it):
+  // - kFifo: implicit vsync, every refreshed guest output image shown once,
+  //   in order, at a vertical blank. Guest output refreshes wait for the
+  //   previous image to be taken by the paint (strict backpressure), so the
+  //   display paces guest frames and frame caps should step aside
+  //   (IsGuestOutputDisplayPaced).
+  // - kMailbox: tear-free, never blocks; each blank shows the newest ready
+  //   image. Frame pacing should run at the refresh rate, phase-locked so
+  //   frames become ready just before a blank (LastGuestFrameReady).
+  // - kTearing: immediate presentation (variable refresh rate displays).
+  enum class HostPresentSync : uint8_t { kUnknown, kTearing, kMailbox, kFifo };
+  static HostPresentSync GetHostPresentSync();
+  static bool IsGuestOutputDisplayPaced() { return GetHostPresentSync() == HostPresentSync::kFifo; }
+  // Mailbox presentation: host steady-clock time (nanoseconds since the
+  // clock's epoch) at which the paint of the latest new guest frame finished
+  // on the GPU - the earliest moment the image could be scanned out - and a
+  // sequence number advancing once per such frame (0 = no samples yet).
+  static uint64_t LastGuestFrameReady(int64_t* ready_ns);
   bool GuestFrameStatsEnabled() const {
     return guest_frame_stats_enabled_.load(std::memory_order_relaxed);
   }
@@ -418,6 +437,12 @@ class Presenter {
   void RequestUIPaintFromUIThread();
 
  protected:
+  // For implementations: the present mode of the connected swapchain (the
+  // generic connection code resets it to kUnknown on disconnect), and the
+  // readiness time of each new guest frame's mailbox paint.
+  static void SetHostPresentSync(HostPresentSync sync);
+  static void PublishGuestFrameReady(int64_t ready_ns);
+
   enum class PaintResult {
     kPresented,
     kPresentedSuboptimal,

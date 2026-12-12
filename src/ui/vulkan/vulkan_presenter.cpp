@@ -11,12 +11,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -249,6 +254,117 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
   return true;
 }
 
+struct VulkanPresenter::ReadyObserver {
+  static constexpr uint32_t kFenceCount = 4;
+
+  explicit ReadyObserver(const VulkanDevice* device) : device_(device) {
+    const VulkanDevice::Functions& dfn = device_->functions();
+    VkFenceCreateInfo fence_create_info = {};
+    fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    for (uint32_t i = 0; i < kFenceCount; ++i) {
+      if (dfn.vkCreateFence(device_->device(), &fence_create_info, nullptr, &fences_[i]) ==
+          VK_SUCCESS) {
+        free_mask_ |= uint32_t(1) << i;
+      }
+    }
+    thread_ = std::thread([this] { Run(); });
+  }
+
+  ~ReadyObserver() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    thread_.join();
+    const VulkanDevice::Functions& dfn = device_->functions();
+    // Submitted signals still pending must land before their fences go.
+    for (uint32_t index : pending_) {
+      dfn.vkWaitForFences(device_->device(), 1, &fences_[index], VK_TRUE, 1'000'000'000ull);
+    }
+    for (VkFence fence : fences_) {
+      if (fence != VK_NULL_HANDLE) {
+        dfn.vkDestroyFence(device_->device(), fence, nullptr);
+      }
+    }
+  }
+
+  // Painting thread: queues an empty submission that signals a fence once
+  // everything submitted before it has finished on the GPU. Skipped (the
+  // frame goes unobserved) when the observer still holds every fence.
+  void Observe(VkQueue queue) {
+    uint32_t index;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (free_mask_ == 0) {
+        return;
+      }
+      index = uint32_t(std::countr_zero(free_mask_));
+      free_mask_ &= ~(uint32_t(1) << index);
+    }
+    const bool submitted = device_->functions().vkQueueSubmit(queue, 0, nullptr,
+                                                              fences_[index]) == VK_SUCCESS;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (submitted) {
+        pending_.push_back(index);
+      } else {
+        free_mask_ |= uint32_t(1) << index;
+      }
+    }
+    if (submitted) {
+      cv_.notify_one();
+    }
+  }
+
+ private:
+  void Run() {
+    const VulkanDevice::Functions& dfn = device_->functions();
+    while (true) {
+      uint32_t index;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return stop_ || !pending_.empty(); });
+        if (stop_) {
+          return;
+        }
+        index = pending_.front();
+        pending_.pop_front();
+      }
+      const VkResult result =
+          dfn.vkWaitForFences(device_->device(), 1, &fences_[index], VK_TRUE, 1'000'000'000ull);
+      if (result == VK_SUCCESS) {
+        PublishGuestFrameReady(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+        dfn.vkResetFences(device_->device(), 1, &fences_[index]);
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (result == VK_SUCCESS) {
+        free_mask_ |= uint32_t(1) << index;
+      } else if (result == VK_TIMEOUT) {
+        // Still pending: keep it out of use rather than resetting it under a
+        // queued submission, and look again.
+        pending_.push_back(index);
+      }
+      // Device loss: the fence stays retired.
+    }
+  }
+
+  const VulkanDevice* device_;
+  VkFence fences_[kFenceCount] = {};
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<uint32_t> pending_;
+  uint32_t free_mask_ = 0;
+  bool stop_ = false;
+  std::thread thread_;
+};
+
+void VulkanPresenter::ReadyObserverDeleter::operator()(ReadyObserver* observer) const {
+  delete observer;
+}
+
 VulkanPresenter::~VulkanPresenter() {
   // Destroy the swapchain after its images are not used for drawing anymore.
   // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
@@ -260,6 +376,7 @@ VulkanPresenter::~VulkanPresenter() {
   // and the vkQueuePresentKHR semaphore wait).
   // This will await completion of all paint submissions also.
   paint_context_.DestroySwapchainAndVulkanSurface();
+  ready_observer_.reset();
 
   // Await completion of the usage of everything before destroying anything
   // (paint submission completion already awaited).
@@ -284,6 +401,7 @@ VulkanPresenter::~VulkanPresenter() {
     dfn.vkDestroySemaphore(device, retired_present_semaphore, nullptr);
   }
   paint_context_.retired_present_semaphores.clear();
+  util::DestroyAndNullHandle(dfn.vkDestroyFence, device, paint_context_.acquire_fence);
 
   if (paint_context_.swapchain_render_pass != VK_NULL_HANDLE) {
     dfn.vkDestroyRenderPass(device, paint_context_.swapchain_render_pass, nullptr);
@@ -846,7 +964,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width, new_surface_height,
         old_swapchain, paint_context_.present_queue_family, new_swapchain_format,
-        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo, surface_unusable);
+        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
+        paint_context_.swapchain_is_mailbox, surface_unusable);
     // Destroy the old swapchain that may be retired now.
     if (old_swapchain != VK_NULL_HANDLE) {
       dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
@@ -939,7 +1058,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width, new_surface_height,
         VK_NULL_HANDLE, paint_context_.present_queue_family, new_swapchain_format,
-        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo, surface_unusable);
+        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
+        paint_context_.swapchain_is_mailbox, surface_unusable);
     if (paint_context_.swapchain == VK_NULL_HANDLE) {
       // Failed to create the swapchain for the new Vulkan surface - destroy the
       // Vulkan surface.
@@ -1129,6 +1249,9 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
   }
 
   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
+  SetHostPresentSync(paint_context_.swapchain_is_fifo      ? HostPresentSync::kFifo
+                     : paint_context_.swapchain_is_mailbox ? HostPresentSync::kMailbox
+                                                           : HostPresentSync::kTearing);
   return SurfacePaintConnectResult::kSuccess;
 }
 
@@ -1201,7 +1324,8 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
 VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width, uint32_t height,
     VkSwapchainKHR old_swapchain, uint32_t& present_queue_family_out, VkFormat& image_format_out,
-    VkExtent2D& image_extent_out, bool& is_fifo_out, bool& ui_surface_unusable_out) {
+    VkExtent2D& image_extent_out, bool& is_fifo_out, bool& is_mailbox_out,
+    bool& ui_surface_unusable_out) {
   ui_surface_unusable_out = false;
 
   const VulkanInstance::Functions& ifn = vulkan_device->vulkan_instance()->functions();
@@ -1513,6 +1637,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   present_queue_family_out = queue_family_index_present;
   image_format_out = swapchain_create_info.imageFormat;
   image_extent_out = swapchain_create_info.imageExtent;
+  is_mailbox_out = swapchain_create_info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
   is_fifo_out = swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
                 swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
   return swapchain;
@@ -1678,11 +1803,36 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   // safe to return early from this function in case of an error.
 
   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
+  // FIFO frees images only at vertical blanks, and the acquire returns before
+  // the image is free. A semaphore would make the GPU wait for the blank, and
+  // as the paint shares the queue the command processor renders on, every
+  // later guest frame's GPU work queued behind that wait (measured: the
+  // command processor blocked on its frame fences for up to 2-3 refreshes at
+  // ~45% GPU load). Wait for the image on the host instead: with implicit
+  // vsync, painting always runs on the UI thread
+  // (Presenter::GetDesiredPaintModeFromUIThread), never on the thread that
+  // produces guest output.
+  const bool acquire_on_host = paint_context_.swapchain_is_fifo;
+  if (acquire_on_host && paint_context_.acquire_fence == VK_NULL_HANDLE) {
+    VkFenceCreateInfo fence_create_info = {};
+    fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (dfn.vkCreateFence(device, &fence_create_info, nullptr, &paint_context_.acquire_fence) !=
+        VK_SUCCESS) {
+      REXLOG_ERROR("VulkanPresenter: Failed to create the swapchain image acquisition fence");
+      return PaintResult::kNotPresented;
+    }
+  }
   uint32_t swapchain_image_index;
   const auto timing_acquire_start = std::chrono::steady_clock::now();
-  VkResult acquire_result =
-      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
-                                VK_NULL_HANDLE, &swapchain_image_index);
+  VkResult acquire_result = dfn.vkAcquireNextImageKHR(
+      device, paint_context_.swapchain, UINT64_MAX,
+      acquire_on_host ? VK_NULL_HANDLE : acquire_semaphore,
+      acquire_on_host ? paint_context_.acquire_fence : VK_NULL_HANDLE, &swapchain_image_index);
+  if (acquire_on_host &&
+      (acquire_result == VK_SUCCESS || acquire_result == VK_SUBOPTIMAL_KHR)) {
+    dfn.vkWaitForFences(device, 1, &paint_context_.acquire_fence, VK_TRUE, UINT64_MAX);
+    dfn.vkResetFences(device, 1, &paint_context_.acquire_fence);
+  }
   const auto timing_acquire_end = std::chrono::steady_clock::now();
   switch (acquire_result) {
     case VK_SUCCESS:
@@ -1745,6 +1895,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
   std::shared_ptr<GuestOutputImage> guest_output_image;
+  // Identifies the guest frame painted (each refresh gets a new submission
+  // index), so a repaint of the same frame isn't reported as a new one.
+  uint64_t painted_refresher_submission = 0;
   {
     uint32_t guest_output_mailbox_index;
     std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
@@ -1752,6 +1905,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     if (guest_output_mailbox_index != UINT32_MAX) {
       assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+      painted_refresher_submission =
+          guest_output_images_[guest_output_mailbox_index].last_refresher_submission;
     }
     // Incremented the reference count of the guest output image - safe to leave
     // the consumer critical section now as everything here either will be using
@@ -2305,9 +2460,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   VkSubmitInfo submit_info;
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit_info.pNext = nullptr;
-  submit_info.waitSemaphoreCount = 1;
-  submit_info.pWaitSemaphores = &acquire_semaphore;
-  submit_info.pWaitDstStageMask = &acquire_semaphore_wait_stage;
+  // Host-acquired images are already free (see acquire_on_host).
+  submit_info.waitSemaphoreCount = acquire_on_host ? 0 : 1;
+  submit_info.pWaitSemaphores = acquire_on_host ? nullptr : &acquire_semaphore;
+  submit_info.pWaitDstStageMask = acquire_on_host ? nullptr : &acquire_semaphore_wait_stage;
   submit_info.commandBufferCount = command_buffer_count;
   submit_info.pCommandBuffers = command_buffers;
   submit_info.signalSemaphoreCount = 1;
@@ -2372,6 +2528,19 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+  }
+  if (paint_context_.swapchain_is_mailbox &&
+      (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) &&
+      painted_refresher_submission > ready_last_refresher_submission_) {
+    // A new guest frame went out: report when its paint completes (see
+    // Presenter::LastGuestFrameReady).
+    ready_last_refresher_submission_ = painted_refresher_submission;
+    if (!ready_observer_) {
+      ready_observer_.reset(new ReadyObserver(vulkan_device_));
+    }
+    const VulkanDevice::Queue::Acquisition queue_acquisition =
+        vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+    ready_observer_->Observe(queue_acquisition.queue());
   }
   const auto timing_present_end = std::chrono::steady_clock::now();
   AccumulateAndMaybeLogPresentTiming(

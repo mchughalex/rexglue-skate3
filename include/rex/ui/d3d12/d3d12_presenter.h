@@ -316,6 +316,15 @@ class D3D12Presenter final : public Presenter {
   // well as by presenter initialization and shutdown.
   PaintContext paint_context_;
 
+  // Mailbox pacing feedback (Presenter::PublishGuestFrameReady): a fence
+  // signalled after each new guest frame's present, watched by a thread.
+  struct ReadyObserver;
+  struct ReadyObserverDeleter {
+    void operator()(ReadyObserver* observer) const;
+  };
+  std::unique_ptr<ReadyObserver, ReadyObserverDeleter> ready_observer_;
+  UINT64 ready_last_refresher_submission_ = 0;
+
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   void* temporal_upscaler_context_ = nullptr;
   uint32_t temporal_upscaler_max_render_width_ = 0;
