@@ -541,6 +541,21 @@ class RenderTargetCache {
                                             RenderTarget*& color_render_target_out,
                                             std::vector<Transfer>& color_transfers_out);
 
+  // Sets up a clear of an EDRAM sample-space rectangle (relative to the render target's base) in the
+  // host render target with the given base, pitch, sample count and guest format (32bpp colour or
+  // depth), via a host render target clear like PrepareHostRenderTargetsResolveClear. For a clear the
+  // guest issued over the same tiles at another sample count or format: the EDRAM then holds the raw
+  // clear value, which this render target reads in its own format. Ownership of the covered tiles moves
+  // to it. Returns whether anything is left to clear.
+  bool PrepareHostRenderTargetClearSamples(bool is_depth, uint32_t base_tiles,
+                                           uint32_t pitch_tiles_at_32bpp,
+                                           xenos::MsaaSamples msaa_samples, uint32_t guest_format,
+                                           uint32_t x_samples, uint32_t y_samples,
+                                           uint32_t width_samples, uint32_t height_samples,
+                                           Transfer::Rectangle& clear_rectangle_out,
+                                           RenderTarget*& render_target_out,
+                                           std::vector<Transfer>& transfers_out);
+
   // Returns whether every EDRAM tile range for which the given render target
   // holds the up-to-date contents - as the current owner, or as the latest
   // host depth copy if the host depth encoding differs from the guest - lies

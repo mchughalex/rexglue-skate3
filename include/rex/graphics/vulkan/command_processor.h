@@ -481,6 +481,21 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint64_t last_used_frame = 0;
   };
   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
+  // App readback range copies (app_readback.h) in flight: recorded into a readback_buffers_ slot with no
+  // queue drain, copied into guest memory once their submission has completed (DeliverAppReadbacks, at
+  // each swap; wait = true awaits them first). A synchronous drain at every copy left 3-5 ms of GPU idle
+  // time per frame on average (Skate 3's crowd atlas).
+  struct PendingAppReadback {
+    uint64_t key = 0;
+    uint32_t index = 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    uint64_t submission = 0;
+    uint32_t address = 0;
+    uint32_t length = 0;
+    uint32_t guest_frame = 0;
+  };
+  std::vector<PendingAppReadback> pending_app_readbacks_;
+  void DeliverAppReadbacks(bool wait);
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
@@ -856,6 +871,19 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint64_t gpu_profile_span_us_ = 0;
   uint64_t gpu_profile_submissions_ = 0;
   uint32_t gpu_profile_frames_ = 0;
+  // App readback passes (app_readback.h): the EDRAM bases the last executed app-pass draw used, so a
+  // suppressed resolve's clear of those bases still runs (clear only).
+  uint32_t app_pass_color_base_ = UINT32_MAX;
+  uint32_t app_pass_depth_base_ = UINT32_MAX;
+  uint64_t app_pass_draw_frame_ = 0;
+  bool AppPassClearWanted(const RegisterFile& regs);
+  // A dropped resolve's clear of the tiles an app pass draws into, pending until the app pass's next
+  // draw, which applies it to the app pass's own render targets (ApplyAppPassPendingClears).
+  VulkanRenderTargetCache::ResolveClearSamples app_pass_pending_clear_;
+  bool app_pass_pending_depth_ = false;
+  bool app_pass_pending_color_ = false;
+  void ApplyAppPassPendingClears(const RegisterFile& regs);
+  uint64_t GuestPassKey(const RegisterFile& regs) const;
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;
     uint32_t size = UINT32_MAX;

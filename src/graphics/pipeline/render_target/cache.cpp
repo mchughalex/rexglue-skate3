@@ -1124,6 +1124,92 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
   return true;
 }
 
+bool RenderTargetCache::PrepareHostRenderTargetClearSamples(
+    bool is_depth, uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp,
+    xenos::MsaaSamples msaa_samples, uint32_t guest_format, uint32_t x_samples,
+    uint32_t y_samples, uint32_t width_samples, uint32_t height_samples,
+    Transfer::Rectangle& clear_rectangle_out, RenderTarget*& render_target_out,
+    std::vector<Transfer>& transfers_out) {
+  assert_true(GetPath() == Path::kHostRenderTargets);
+  render_target_out = nullptr;
+  transfers_out.clear();
+  if (msaa_samples > xenos::MsaaSamples::k4X || !pitch_tiles_at_32bpp ||
+      base_tiles >= xenos::kEdramTileCount || !width_samples || !height_samples) {
+    return false;
+  }
+  if (!is_depth &&
+      xenos::IsColorRenderTargetFormat64bpp(xenos::ColorRenderTargetFormat(guest_format))) {
+    return false;
+  }
+  const uint32_t msaa_samples_x_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
+  const uint32_t msaa_samples_y_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+  if (pitch_tiles_at_32bpp > ((xenos::kTexture2DCubeMaxWidthHeight << msaa_samples_x_log2) +
+                              (xenos::kEdramTileWidthSamples - 1)) /
+                                 xenos::kEdramTileWidthSamples) {
+    return false;
+  }
+  const uint32_t pitch_pixels =
+      pitch_tiles_at_32bpp * (xenos::kEdramTileWidthSamples >> msaa_samples_x_log2);
+  if (pitch_pixels * draw_resolution_scale_x() > GetMaxRenderTargetWidth()) {
+    return false;
+  }
+  const uint32_t render_target_height_pixels =
+      GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples);
+  // A uniform clear covers the same samples at any sample count: sample columns / rows map to pixels
+  // by the sample layout (2x: two rows of samples per pixel, 4x: two columns too).
+  Transfer::Rectangle clear_rectangle;
+  clear_rectangle.x_pixels = std::min(x_samples >> msaa_samples_x_log2, pitch_pixels);
+  clear_rectangle.y_pixels = std::min(y_samples >> msaa_samples_y_log2, render_target_height_pixels);
+  const uint32_t x_end_pixels =
+      std::min((x_samples + width_samples + (uint32_t(1) << msaa_samples_x_log2) - 1) >>
+                   msaa_samples_x_log2,
+               pitch_pixels);
+  const uint32_t y_end_pixels =
+      std::min((y_samples + height_samples + (uint32_t(1) << msaa_samples_y_log2) - 1) >>
+                   msaa_samples_y_log2,
+               render_target_height_pixels);
+  if (x_end_pixels <= clear_rectangle.x_pixels || y_end_pixels <= clear_rectangle.y_pixels) {
+    return false;
+  }
+  clear_rectangle.width_pixels = x_end_pixels - clear_rectangle.x_pixels;
+  clear_rectangle.height_pixels = y_end_pixels - clear_rectangle.y_pixels;
+
+  // The tiles containing the area to be cleared (same as in PrepareHostRenderTargetsResolveClear).
+  const uint32_t clear_start_tiles =
+      ((clear_rectangle.y_pixels << msaa_samples_y_log2) / xenos::kEdramTileHeightSamples) *
+          pitch_tiles_at_32bpp +
+      (clear_rectangle.x_pixels << msaa_samples_x_log2) / xenos::kEdramTileWidthSamples;
+  const uint32_t clear_end_tiles =
+      (((clear_rectangle.y_pixels + clear_rectangle.height_pixels - 1) << msaa_samples_y_log2) /
+       xenos::kEdramTileHeightSamples) *
+          pitch_tiles_at_32bpp +
+      ((clear_rectangle.x_pixels + clear_rectangle.width_pixels - 1) << msaa_samples_x_log2) /
+          xenos::kEdramTileWidthSamples +
+      1;
+  const uint32_t start_tiles = std::min(clear_start_tiles, xenos::kEdramTileCount);
+  const uint32_t length_tiles = std::min(clear_end_tiles, xenos::kEdramTileCount) - start_tiles;
+  if (!length_tiles) {
+    return false;
+  }
+
+  RenderTargetKey key;
+  key.base_tiles = base_tiles;
+  key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
+  key.msaa_samples = msaa_samples;
+  key.is_depth = uint32_t(is_depth);
+  key.resource_format =
+      is_depth ? guest_format
+               : uint32_t(GetColorResourceFormat(xenos::ColorRenderTargetFormat(guest_format)));
+  RenderTarget* render_target = GetOrCreateRenderTarget(key);
+  if (!render_target) {
+    return false;
+  }
+  clear_rectangle_out = clear_rectangle;
+  render_target_out = render_target;
+  ChangeOwnership(key, start_tiles, length_tiles, &transfers_out, &clear_rectangle);
+  return true;
+}
+
 RenderTargetCache::RenderTarget*
 RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
     xenos::ColorRenderTargetFormat color_format) {

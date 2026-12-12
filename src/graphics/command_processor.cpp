@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
 #include <rex/chrono/clock.h>
+#include <rex/graphics/app_readback.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
@@ -101,6 +103,14 @@ REXCVAR_DEFINE_INT32(native_render_force_resolve_readback_min_length, 0, "GPU",
     .range(0, 16 * 1024 * 1024)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_INT32(native_render_app_readback_frames, 4, "GPU",
+                     "App-registered resolve readback ranges (rex/graphics/app_readback.h; Skate 3's crowd "
+                     "impostor atlas): resolves into a registered range are copied to guest memory in one GPU "
+                     "frame out of this many (4: the atlas updates 15 times a second at 60 fps). Vulkan "
+                     "delivers the copies once their submission completes; D3D12 waits for each")
+    .range(1, 60)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(readback_memexport, false, "GPU",
                     "Enable CPU readback of shader memexport writes for guest memory "
                     "coherency (can reduce correctness issues, but may add GPU/CPU sync cost)")
@@ -151,7 +161,227 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
   return ReadbackResolveMode::kDisabled;
 }
 
+// App-registered readback ranges (see app_readback.h): start << 32 | length, and the GPU frame + 1 whose
+// copy window is open (0 = none yet).
+std::atomic<uint64_t> g_app_readback_range[kAppResolveReadbackSlots];
+std::atomic<uint64_t> g_app_readback_window[kAppResolveReadbackSlots];
+// The GPU frame + 1 of the last copy frame shared by all slots (0 = none yet): every armed range is copied in
+// the same frames (per-slot windows drift apart: an image and its coverage copied in alternate frames
+// would each pair with a different frame).
+std::atomic<uint64_t> g_app_readback_copy_frame{0};
+// Per slot: (guest frame of the latest copy << 32) | CPU copies landed, never reset
+// (NoteAppResolveReadbackCopy / AppResolveReadbackCopyInfo).
+std::atomic<uint64_t> g_app_readback_copies[kAppResolveReadbackSlots];
+// Guest frame serials (app_readback.h): swap packets written by VdSwap / executed by the command processor.
+std::atomic<uint32_t> g_guest_swaps_issued{0};
+std::atomic<uint32_t> g_guest_swaps_executed{0};
+
+// The slot whose registered range holds this guest physical address, or kAppResolveReadbackSlots.
+uint32_t FindAppResolveReadbackSlot(uint32_t guest_address) {
+  const uint64_t address = guest_address & 0x1FFFFFFFu;
+  for (uint32_t slot = 0; slot < kAppResolveReadbackSlots; ++slot) {
+    const uint64_t range = g_app_readback_range[slot].load(std::memory_order_relaxed);
+    const uint64_t start = range >> 32, end = start + (range & 0xFFFFFFFFu);
+    if (range != 0 && address >= start && address < end) {
+      return slot;
+    }
+  }
+  return kAppResolveReadbackSlots;
+}
+
 }  // namespace
+
+void SetAppResolveReadbackRange(uint32_t slot, uint32_t start, uint32_t length) {
+  if (slot >= kAppResolveReadbackSlots) {
+    return;
+  }
+  const uint64_t value = length != 0 ? (uint64_t(start) << 32) | length : 0;
+  if (g_app_readback_range[slot].exchange(value, std::memory_order_relaxed) != value) {
+    g_app_readback_window[slot].store(0, std::memory_order_relaxed);
+    if (value != 0) {
+      REXLOG_INFO("readback-window: app range {} = 0x{:08X}+0x{:X} (CPU copy every {} GPU frames)", slot,
+                  start, length, REXCVAR_GET(native_render_app_readback_frames));
+    }
+  }
+}
+
+bool AppResolveReadbackWanted(uint32_t written_address, uint32_t written_length, uint64_t frame) {
+  const uint64_t interval = uint64_t(std::max(1, REXCVAR_GET(native_render_app_readback_frames)));
+  for (uint32_t slot = 0; slot < kAppResolveReadbackSlots; ++slot) {
+    const uint64_t range = g_app_readback_range[slot].load(std::memory_order_relaxed);
+    if (range == 0) {
+      continue;
+    }
+    const uint64_t start = range >> 32, end = start + (range & 0xFFFFFFFFu);
+    if (uint64_t(written_address) >= end || uint64_t(written_address) + written_length <= start) {
+      continue;
+    }
+    const uint64_t window = g_app_readback_window[slot].load(std::memory_order_relaxed);
+    if (window == frame + 1) {
+      // A later resolve into the range in the same frame: the game may reuse the memory after its own use
+      // (Skate 3 resolves the crowd atlas, then two more passes write there in the same frame, the last an
+      // opaque black fill). Only the first is copied.
+      return false;
+    }
+    // The shared copy frame: open (another slot copied this frame) or due.
+    const uint64_t copy_frame = g_app_readback_copy_frame.load(std::memory_order_relaxed);
+    if (copy_frame == frame + 1 || copy_frame == 0 || frame + 1 >= copy_frame + interval) {
+      g_app_readback_copy_frame.store(frame + 1, std::memory_order_relaxed);
+      g_app_readback_window[slot].store(frame + 1, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+namespace {
+
+// App readback passes (app_readback.h): command processor thread only.
+struct AppReadbackPass {
+  uint64_t key = 0;  // census keys always have bit 63 set: 0 = free
+  uint64_t last_resolve_frame = 0;
+  uint64_t draw_frame = 0;
+  uint32_t draws = 0;
+  bool collided = false;
+};
+constexpr uint32_t kAppReadbackPasses = 4;
+constexpr uint64_t kAppReadbackPassFrames = 120;
+constexpr uint32_t kAppReadbackPassMaxDraws = 256;
+AppReadbackPass g_app_readback_passes[kAppReadbackPasses];
+
+std::string DescribeAppReadbackPass(uint64_t key) {
+  return fmt::format("pitch {} msaa {} fmt {} base {:03X}", uint32_t(key >> 32) & 0x3FFFu,
+                     uint32_t(key >> 28) & 3u, uint32_t(key >> 16) & 0xFu, uint32_t(key) & 0xFFFu);
+}
+
+}  // namespace
+
+void NoteAppResolveReadbackCopy(uint32_t written_address, uint32_t guest_frame) {
+  const uint32_t slot = FindAppResolveReadbackSlot(written_address);
+  if (slot < kAppResolveReadbackSlots) {
+    // One writer (the command processor thread): load + store keeps count and frame in one word.
+    const uint64_t old = g_app_readback_copies[slot].load(std::memory_order_relaxed);
+    g_app_readback_copies[slot].store((uint64_t(guest_frame) << 32) | uint32_t(uint32_t(old) + 1u),
+                                      std::memory_order_release);
+  }
+}
+
+void NoteAppResolveReadbackCopy(uint32_t written_address) {
+  NoteAppResolveReadbackCopy(written_address, g_guest_swaps_executed.load(std::memory_order_relaxed));
+}
+
+uint64_t AppResolveReadbackCopyInfo(uint32_t guest_address) {
+  const uint32_t slot = FindAppResolveReadbackSlot(guest_address);
+  return slot < kAppResolveReadbackSlots ? g_app_readback_copies[slot].load(std::memory_order_acquire) : 0;
+}
+
+uint32_t AppResolveReadbackCopyCount(uint32_t guest_address) {
+  return uint32_t(AppResolveReadbackCopyInfo(guest_address));
+}
+
+uint32_t NoteGuestSwapIssued() {
+  return g_guest_swaps_issued.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void NoteGuestSwapExecuted(uint32_t serial) {
+  g_guest_swaps_executed.store(serial, std::memory_order_release);
+}
+
+uint32_t GuestSwapsIssued() {
+  return g_guest_swaps_issued.load(std::memory_order_acquire);
+}
+
+uint32_t GuestSwapsExecuted() {
+  return g_guest_swaps_executed.load(std::memory_order_acquire);
+}
+
+bool AppResolveReadbackRangeContains(uint32_t copy_dest_base) {
+  const uint32_t address = copy_dest_base & 0x1FFFFFFFu;
+  for (uint32_t slot = 0; slot < kAppResolveReadbackSlots; ++slot) {
+    const uint64_t range = g_app_readback_range[slot].load(std::memory_order_relaxed);
+    const uint64_t start = range >> 32, end = start + (range & 0xFFFFFFFFu);
+    if (range != 0 && address >= start && address < end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace {
+
+// True when an app range copy is taken in this GPU frame: a range's window is already open for it (its
+// first resolve this frame), or due (AppResolveReadbackWanted opens it at the frame's first resolve into
+// the range). A learned app pass only draws and resolves in those frames: its other frames' images would
+// never be copied anywhere (Skate 3's crowd target render: ~1.7 ms of GPU time a frame at the 2x draw
+// scale, for a copy every 4th frame).
+bool AppReadbackFrameDue(uint64_t frame) {
+  const uint64_t interval = uint64_t(std::max(1, REXCVAR_GET(native_render_app_readback_frames)));
+  const uint64_t copy_frame = g_app_readback_copy_frame.load(std::memory_order_relaxed);
+  return copy_frame == 0 || copy_frame == frame + 1 || frame + 1 >= copy_frame + interval;
+}
+
+}  // namespace
+
+bool AppReadbackPassResolve(uint64_t pass_key, uint32_t copy_dest_base, uint64_t frame) {
+  const uint32_t address = copy_dest_base & 0x1FFFFFFFu;
+  if (!AppResolveReadbackRangeContains(address)) {
+    return false;
+  }
+  AppReadbackPass* free_slot = nullptr;
+  for (AppReadbackPass& pass : g_app_readback_passes) {
+    if (pass.key == pass_key) {
+      if (pass.collided) {
+        return false;
+      }
+      // Live when it resolved here within the window: its draws ran this frame (in a due frame only).
+      const bool live = frame <= pass.last_resolve_frame + kAppReadbackPassFrames;
+      pass.last_resolve_frame = frame;
+      return live && AppReadbackFrameDue(frame);
+    }
+    if (free_slot == nullptr &&
+        (pass.key == 0 || (!pass.collided && frame > pass.last_resolve_frame + kAppReadbackPassFrames))) {
+      free_slot = &pass;
+    }
+  }
+  if (free_slot == nullptr) {
+    return false;
+  }
+  *free_slot = AppReadbackPass{};
+  free_slot->key = pass_key;
+  free_slot->last_resolve_frame = frame;
+  REXLOG_INFO("readback-window: suppressed pass {} resolves into an app range (0x{:08X}): it runs on the "
+              "emulated GPU from the next frame",
+              DescribeAppReadbackPass(pass_key), address);
+  return false;
+}
+
+bool AppReadbackPassDraw(uint64_t pass_key, uint64_t frame) {
+  for (AppReadbackPass& pass : g_app_readback_passes) {
+    if (pass.key != pass_key) {
+      continue;
+    }
+    if (pass.collided || frame > pass.last_resolve_frame + kAppReadbackPassFrames) {
+      return false;
+    }
+    if (!AppReadbackFrameDue(frame)) {
+      return false;  // no copy this frame: nothing would ever see these draws
+    }
+    if (pass.draw_frame != frame) {
+      pass.draw_frame = frame;
+      pass.draws = 0;
+    }
+    if (++pass.draws > kAppReadbackPassMaxDraws) {
+      pass.collided = true;
+      REXLOG_WARN("readback-window: app pass {} drew more than {} times in one frame (it shares its key "
+                  "with a scene pass): suppressed again",
+                  DescribeAppReadbackPass(pass_key), kAppReadbackPassMaxDraws);
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
                                    system::KernelState* kernel_state)
@@ -1150,7 +1380,13 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   uint32_t frontbuffer_ptr = reader->ReadAndSwap<uint32_t>();
   uint32_t frontbuffer_width = reader->ReadAndSwap<uint32_t>();
   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
-  reader->AdvanceRead((count - 4) * sizeof(uint32_t));
+  if (count >= 5) {
+    // VdSwap's frame serial (app_readback.h): the commands after this packet belong to that guest frame.
+    NoteGuestSwapExecuted(reader->ReadAndSwap<uint32_t>());
+    reader->AdvanceRead((count - 5) * sizeof(uint32_t));
+  } else {
+    reader->AdvanceRead((count - 4) * sizeof(uint32_t));
+  }
 
   {
     PROFILE_SCOPE_COUNTER(kCpuSwapUs);
