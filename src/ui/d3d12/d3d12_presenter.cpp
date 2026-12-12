@@ -14,7 +14,11 @@
 #include <climits>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 #include <rex/assert.h>
@@ -131,11 +135,115 @@ namespace shaders {
 #include "ui/shaders/bytecode/d3d12_5_1/guest_output_triangle_strip_rect_vs.h"
 }  // namespace shaders
 
+// Reports when each new guest frame's paint has finished on the GPU, the
+// D3D12 counterpart of VulkanPresenter::ReadyObserver: the guest frame pacer
+// phase-locks mailbox presentation to the display with it.
+struct D3D12Presenter::ReadyObserver {
+  static constexpr size_t kMaxPending = 4;
+
+  explicit ReadyObserver(ID3D12Device* device) {
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
+      return;
+    }
+    event_ = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (!event_) {
+      fence_.Reset();
+      return;
+    }
+    thread_ = std::thread([this] { Run(); });
+  }
+
+  ~ReadyObserver() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    // A queued signal must land before its fence goes.
+    if (fence_ && fence_->GetCompletedValue() < last_value_ &&
+        SUCCEEDED(fence_->SetEventOnCompletion(last_value_, event_))) {
+      WaitForSingleObject(event_, 1000);
+    }
+    if (event_) {
+      CloseHandle(event_);
+    }
+  }
+
+  // Painting thread: signals once everything submitted before it (the paint
+  // and the present) has finished. Skipped (the frame goes unobserved) while
+  // kMaxPending signals are outstanding.
+  void Observe(ID3D12CommandQueue* queue) {
+    if (!fence_) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (pending_.size() >= kMaxPending) {
+        return;
+      }
+    }
+    if (FAILED(queue->Signal(fence_.Get(), last_value_ + 1))) {
+      return;
+    }
+    ++last_value_;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending_.push_back(last_value_);
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  void Run() {
+    while (true) {
+      UINT64 value;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return stop_ || !pending_.empty(); });
+        if (stop_) {
+          return;
+        }
+        value = pending_.front();
+      }
+      if (fence_->GetCompletedValue() < value) {
+        if (FAILED(fence_->SetEventOnCompletion(value, event_))) {
+          return;  // device removed: no more feedback
+        }
+        if (WaitForSingleObject(event_, 1000) != WAIT_OBJECT_0) {
+          continue;  // still pending: look again (and at stop_)
+        }
+      }
+      PublishGuestFrameReady(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count());
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending_.pop_front();
+    }
+  }
+
+  Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
+  HANDLE event_ = nullptr;
+  UINT64 last_value_ = 0;  // painting thread only
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<UINT64> pending_;
+  bool stop_ = false;
+  std::thread thread_;
+};
+
+void D3D12Presenter::ReadyObserverDeleter::operator()(ReadyObserver* observer) const {
+  delete observer;
+}
+
 D3D12Presenter::~D3D12Presenter() {
   // Await completion of the usage of everything before destroying anything.
   // From most likely the latest to most likely the earliest to be signaled, so
   // just one sleep will likely be needed.
   paint_context_.AwaitSwapChainUsageCompletion();
+  ready_observer_.reset();
   guest_output_resource_refresher_submission_tracker_.Shutdown();
   ui_submission_tracker_.Shutdown();
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
@@ -712,6 +820,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
   Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
+  UINT64 painted_refresher_submission = 0;
   {
     PROFILE_SCOPE_COUNTER(kCpuD3D12PaintConsumeUs);
     uint32_t guest_output_mailbox_index;
@@ -719,6 +828,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
         guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
     if (guest_output_mailbox_index != UINT32_MAX) {
       guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
+      painted_refresher_submission = guest_output_resources_[guest_output_mailbox_index].first;
     }
     // Incremented the reference count of the guest output resource - safe to
     // leave the consumer critical section now as everything here either will be
@@ -1310,6 +1420,24 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   {
     PROFILE_SCOPE_COUNTER(kCpuD3D12PresentUs);
     present_result = paint_context_.swap_chain->Present(sync_interval, present_flags);
+  }
+  // Present mode for the guest frame pacer (Presenter::GetHostPresentSync):
+  // flip-model Present(0) without tearing shows the newest frame at the next
+  // blank and drops older ones (mailbox); Present(1) waits (FIFO).
+  const HostPresentSync present_sync =
+      strict_vsync_present ? HostPresentSync::kFifo
+      : paint_context_.swap_chain_allows_tearing ? HostPresentSync::kTearing
+                                                 : HostPresentSync::kMailbox;
+  SetHostPresentSync(present_sync);
+  if (present_sync == HostPresentSync::kMailbox && SUCCEEDED(present_result) &&
+      painted_refresher_submission > ready_last_refresher_submission_) {
+    // A new guest frame went out: report when its paint completes (see
+    // Presenter::LastGuestFrameReady).
+    ready_last_refresher_submission_ = painted_refresher_submission;
+    if (!ready_observer_) {
+      ready_observer_.reset(new ReadyObserver(provider_.GetDevice()));
+    }
+    ready_observer_->Observe(provider_.GetDirectQueue());
   }
   // Even if presentation has failed, work might have been enqueued anyway
   // internally before the failure according to Jesse Natalie from the DirectX

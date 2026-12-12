@@ -303,10 +303,47 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
   return config;
 }
 
+// See Presenter::GetHostPresentSync: written by the UI thread when the surface
+// paint connection changes, read by the guest output thread and the guest
+// frame pacer.
+std::atomic<uint8_t> g_host_present_sync{0};
+// See Presenter::LastGuestFrameReady: seqlock-style pair (odd sequence =
+// write in progress), one writer (the readiness observer).
+std::atomic<uint64_t> g_guest_frame_ready_seq{0};
+std::atomic<int64_t> g_guest_frame_ready_ns{0};
+
 }  // namespace
 
 namespace rex {
 namespace ui {
+
+Presenter::HostPresentSync Presenter::GetHostPresentSync() {
+  return HostPresentSync(g_host_present_sync.load(std::memory_order_relaxed));
+}
+
+void Presenter::SetHostPresentSync(HostPresentSync sync) {
+  g_host_present_sync.store(uint8_t(sync), std::memory_order_relaxed);
+}
+
+void Presenter::PublishGuestFrameReady(int64_t ready_ns) {
+  const uint64_t seq = g_guest_frame_ready_seq.load(std::memory_order_relaxed);
+  g_guest_frame_ready_seq.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  g_guest_frame_ready_ns.store(ready_ns, std::memory_order_relaxed);
+  g_guest_frame_ready_seq.store(seq + 2, std::memory_order_release);
+}
+
+uint64_t Presenter::LastGuestFrameReady(int64_t* ready_ns) {
+  while (true) {
+    const uint64_t seq = g_guest_frame_ready_seq.load(std::memory_order_acquire);
+    const int64_t ns = g_guest_frame_ready_ns.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if ((seq & 1) == 0 && g_guest_frame_ready_seq.load(std::memory_order_relaxed) == seq) {
+      *ready_ns = ns;
+      return seq / 2;
+    }
+  }
+}
 
 void Presenter::FatalErrorHostGpuLossCallback([[maybe_unused]] bool is_responsible,
                                               [[maybe_unused]] bool statically_from_ui_thread) {
@@ -658,7 +695,13 @@ bool Presenter::RefreshGuestOutput(
     guest_output_active_last_refresh_ = false;
   }
 
-  if (REXCVAR_GET(presenter_strict_guest_output_backpressure)) {
+  // Implicit vsync shows every image once at a blank, so waiting for the
+  // previous image's consumption locks guest frames to the display: each
+  // frame is shown exactly once, and the occasional slow frame is absorbed by
+  // the queued images instead of turning into a drop/repeat pair at an
+  // arbitrary frame-to-blank phase (the periodic micro-hitch of a free-running
+  // 60 fps cap on a 60 Hz panel).
+  if (REXCVAR_GET(presenter_strict_guest_output_backpressure) || IsGuestOutputDisplayPaced()) {
     const int32_t timeout_ms =
         REXCVAR_GET(presenter_strict_guest_output_backpressure_timeout_ms);
     std::unique_lock<std::mutex> producer_wait_lock(
@@ -1549,6 +1592,7 @@ void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnection
   }
   surface_paint_connection_state_ = new_state;
   surface_paint_connection_has_implicit_vsync_ = false;
+  SetHostPresentSync(HostPresentSync::kUnknown);
   surface_width_in_paint_connection_ = 0;
   surface_height_in_paint_connection_ = 0;
 }
