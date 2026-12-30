@@ -238,6 +238,9 @@ std::vector<std::string_view> GetSimpleSettingsCvars() {
   if (HasCvar("skate3_ultrawide")) {
     cvars.push_back("skate3_ultrawide");
   }
+  if (HasCvar("skate3_ultrawide_hud_edges")) {
+    cvars.push_back("skate3_ultrawide_hud_edges");
+  }
   if (HasCvar("skate3_field_of_view")) {
     cvars.push_back("skate3_field_of_view");
   }
@@ -1026,6 +1029,8 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
   frame_cap_index_ = FrameCapIndexFromCvar();
   aspect_ratio_index_ =
       HasCvar("skate3_ultrawide") && rex::cvar::Query<bool>("skate3_ultrawide") ? 1 : 0;
+  hud_edges_ = HasCvar("skate3_ultrawide_hud_edges") &&
+               rex::cvar::Query<bool>("skate3_ultrawide_hud_edges");
   msaa_index_ = MsaaIndexFromCvar();
   shadow_quality_index_ = ShadowQualityIndexFromCvar();
   static_shadow_res_index_ = StaticShadowResIndexFromCvar();
@@ -1404,6 +1409,28 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
         row.index = &aspect_ratio_index_;
         row.reset = [this] {
           aspect_ratio_index_ = CvarDefaultBool("skate3_ultrawide", false) ? 1 : 0;
+        };
+        rows.push_back(std::move(row));
+      }
+      if (HasCvar("skate3_ultrawide_hud_edges")) {
+        RowSpec row;
+        row.kind = RowSpec::kEnum;
+        row.label = "HUD Position";
+        row.desc =
+            "Where the gameplay HUD sits with the 21:9 aspect ratio. Centered "
+            "keeps it in the 16:9 area; Screen Edges moves the left and right "
+            "parts out to the sides. Menus and videos stay centered. Applies "
+            "immediately.";
+        row.options = {"Centered", "Screen Edges"};
+        row.flag = &hud_edges_;
+        row.on_enum_change = [this](int value) {
+          SetBoolCvar("skate3_ultrawide_hud_edges", value != 0);
+          SaveSimpleSettingsConfig(config_path_);
+        };
+        row.reset = [this] {
+          hud_edges_ = CvarDefaultBool("skate3_ultrawide_hud_edges", false);
+          SetBoolCvar("skate3_ultrawide_hud_edges", hud_edges_);
+          SaveSimpleSettingsConfig(config_path_);
         };
         rows.push_back(std::move(row));
       }

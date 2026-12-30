@@ -101,6 +101,7 @@ class SimpleSettingsDialog final : public ImGuiDialog {
   int resolution_scale_index_ = 0;
   int frame_cap_index_ = 0;
   int aspect_ratio_index_ = 0;
+  bool hud_edges_ = false;
   int msaa_index_ = 2;
   int shadow_quality_index_ = 2;
   int static_shadow_res_index_ = 2;
